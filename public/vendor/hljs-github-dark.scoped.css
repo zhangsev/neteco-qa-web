@@ -1,0 +1,27 @@
+/* highlight.js github-dark (BSD-3-Clause)，仅在新版、前卫主题下生效 */
+html:is([data-theme="modern"],[data-theme="neo"]) code.hljs{display: block;
+  overflow-x: auto;
+  padding: 1em}
+html:is([data-theme="modern"],[data-theme="neo"]) code.hljs{padding: 3px 5px}
+html:is([data-theme="modern"],[data-theme="neo"]) .hljs{color: #c9d1d9;
+  background: #0d1117}
+html:is([data-theme="modern"],[data-theme="neo"]) .hljs-doctag, html:is([data-theme="modern"],[data-theme="neo"]) .hljs-keyword, html:is([data-theme="modern"],[data-theme="neo"]) .hljs-meta .hljs-keyword, html:is([data-theme="modern"],[data-theme="neo"]) .hljs-template-tag, html:is([data-theme="modern"],[data-theme="neo"]) .hljs-template-variable, html:is([data-theme="modern"],[data-theme="neo"]) .hljs-type, html:is([data-theme="modern"],[data-theme="neo"]) .hljs-variable.language_{color: #ff7b72}
+html:is([data-theme="modern"],[data-theme="neo"]) .hljs-title, html:is([data-theme="modern"],[data-theme="neo"]) .hljs-title.class_, html:is([data-theme="modern"],[data-theme="neo"]) .hljs-title.class_.inherited__, html:is([data-theme="modern"],[data-theme="neo"]) .hljs-title.function_{color: #d2a8ff}
+html:is([data-theme="modern"],[data-theme="neo"]) .hljs-attr, html:is([data-theme="modern"],[data-theme="neo"]) .hljs-attribute, html:is([data-theme="modern"],[data-theme="neo"]) .hljs-literal, html:is([data-theme="modern"],[data-theme="neo"]) .hljs-meta, html:is([data-theme="modern"],[data-theme="neo"]) .hljs-number, html:is([data-theme="modern"],[data-theme="neo"]) .hljs-operator, html:is([data-theme="modern"],[data-theme="neo"]) .hljs-variable, html:is([data-theme="modern"],[data-theme="neo"]) .hljs-selector-attr, html:is([data-theme="modern"],[data-theme="neo"]) .hljs-selector-class, html:is([data-theme="modern"],[data-theme="neo"]) .hljs-selector-id{color: #79c0ff}
+html:is([data-theme="modern"],[data-theme="neo"]) .hljs-regexp, html:is([data-theme="modern"],[data-theme="neo"]) .hljs-string, html:is([data-theme="modern"],[data-theme="neo"]) .hljs-meta .hljs-string{color: #a5d6ff}
+html:is([data-theme="modern"],[data-theme="neo"]) .hljs-built_in, html:is([data-theme="modern"],[data-theme="neo"]) .hljs-symbol{color: #ffa657}
+html:is([data-theme="modern"],[data-theme="neo"]) .hljs-comment, html:is([data-theme="modern"],[data-theme="neo"]) .hljs-code, html:is([data-theme="modern"],[data-theme="neo"]) .hljs-formula{color: #8b949e}
+html:is([data-theme="modern"],[data-theme="neo"]) .hljs-name, html:is([data-theme="modern"],[data-theme="neo"]) .hljs-quote, html:is([data-theme="modern"],[data-theme="neo"]) .hljs-selector-tag, html:is([data-theme="modern"],[data-theme="neo"]) .hljs-selector-pseudo{color: #7ee787}
+html:is([data-theme="modern"],[data-theme="neo"]) .hljs-subst{color: #c9d1d9}
+html:is([data-theme="modern"],[data-theme="neo"]) .hljs-section{color: #1f6feb;
+  font-weight: bold}
+html:is([data-theme="modern"],[data-theme="neo"]) .hljs-bullet{color: #f2cc60}
+html:is([data-theme="modern"],[data-theme="neo"]) .hljs-emphasis{color: #c9d1d9;
+  font-style: italic}
+html:is([data-theme="modern"],[data-theme="neo"]) .hljs-strong{color: #c9d1d9;
+  font-weight: bold}
+html:is([data-theme="modern"],[data-theme="neo"]) .hljs-addition{color: #aff5b4;
+  background-color: #033a16}
+html:is([data-theme="modern"],[data-theme="neo"]) .hljs-deletion{color: #ffdcd7;
+  background-color: #67060c}
+html:is([data-theme="modern"],[data-theme="neo"]) .hljs-char.escape_, html:is([data-theme="modern"],[data-theme="neo"]) .hljs-link, html:is([data-theme="modern"],[data-theme="neo"]) .hljs-params, html:is([data-theme="modern"],[data-theme="neo"]) .hljs-property, html:is([data-theme="modern"],[data-theme="neo"]) .hljs-punctuation, html:is([data-theme="modern"],[data-theme="neo"]) .hljs-tag{}

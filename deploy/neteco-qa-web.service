@@ -1,0 +1,21 @@
+# 备选方案：主机上没有 nginx 时，用 Node 自带服务器托管页面并转发 /api/ask。
+# 需要 Node.js >= 18。复制到 /etc/systemd/system/，然后：
+#   systemctl daemon-reload && systemctl enable --now neteco-qa-web
+[Unit]
+Description=SPMS 技术问答网页（静态页面 + /api 转发）
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/agent-workspace/web/neteco-qa/app
+ExecStart=/usr/bin/env node server.mjs --root dist --host 0.0.0.0 --port 8080 --proxy http://127.0.0.1:8090
+Restart=on-failure
+RestartSec=3
+User=nobody
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

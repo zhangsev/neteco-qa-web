@@ -1,0 +1,385 @@
+/* ==========================================================================
+   前卫界面（html[data-theme="neo"]）—— 「控制台」风格
+   与经典 / 新版共用 DOM，但重排布局：
+     · 悬浮玻璃侧栏 + 会话编号
+     · 提问以大号编号标题呈现（Q.01），回答为带角标的面板（A.01）
+     · 宽屏下回答 / 证据（引用）双栏，证据栏吸附
+     · 命令行式悬浮输入栏，流光边框
+     · 深色网格 + 极光背景，等宽字体标签
+   ========================================================================== */
+
+html[data-theme="neo"] {
+  --bg: #06070b;
+  --panel: rgba(255, 255, 255, .035);
+  --panel-2: rgba(255, 255, 255, .06);
+  --line: rgba(255, 255, 255, .09);
+  --line-2: rgba(255, 255, 255, .16);
+  --text: #e8eaf0;
+  --muted: #8a91a5;
+  --dim: #5b6275;
+  --lime: #d4ff3f;
+  --cyan: #4de2ff;
+  --violet: #9b7bff;
+  --danger: #ff4d6d;
+  --warn: #ffb020;
+  --accent: var(--lime);
+  --mono: "JetBrains Mono", "Cascadia Code", "Cascadia Mono", Consolas, "SFMono-Regular", Menlo, monospace;
+  --display: "Segoe UI Variable Display", "Segoe UI", -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --content-w: 1180px;
+  --side-w: 270px;
+  color-scheme: dark;
+  color: var(--text);
+}
+
+html[data-theme="neo"] body {
+  background-color: var(--bg);
+  background-image:
+    linear-gradient(rgba(255, 255, 255, .028) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, .028) 1px, transparent 1px);
+  background-size: 40px 40px;
+  background-position: -1px -1px;
+}
+html[data-theme="neo"] ::selection { background: var(--lime); color: #000; }
+html[data-theme="neo"] * { scrollbar-width: thin; scrollbar-color: #2a2f3d transparent; }
+html[data-theme="neo"] :focus-visible { outline-color: var(--lime); }
+
+/* 极光背景 */
+html[data-theme="neo"] .app { position: relative; isolation: isolate; }
+html[data-theme="neo"] .app::before,
+html[data-theme="neo"] .app::after {
+  content: ""; position: fixed; z-index: -1; pointer-events: none; border-radius: 50%; filter: blur(90px); opacity: .55;
+}
+html[data-theme="neo"] .app::before {
+  width: 620px; height: 620px; right: -160px; top: -220px;
+  background: radial-gradient(circle, rgba(155, 123, 255, .55), transparent 65%);
+  animation: neo-drift 22s ease-in-out infinite alternate;
+}
+html[data-theme="neo"] .app::after {
+  width: 560px; height: 560px; left: 18%; bottom: -300px;
+  background: radial-gradient(circle, rgba(77, 226, 255, .35), rgba(212, 255, 63, .12) 45%, transparent 70%);
+  animation: neo-drift 28s ease-in-out infinite alternate-reverse;
+}
+@keyframes neo-drift { from { transform: translate(0, 0) scale(1); } to { transform: translate(-80px, 60px) scale(1.15); } }
+
+/* ---------- 侧栏：悬浮玻璃面板 ---------- */
+html[data-theme="neo"] .sidebar {
+  margin: 12px 0 12px 12px; height: calc(100% - 24px); border-radius: 20px;
+  background: rgba(13, 15, 22, .72); backdrop-filter: blur(18px) saturate(140%);
+  border: 1px solid var(--line); box-shadow: 0 30px 60px -30px rgba(0, 0, 0, .8), inset 0 1px 0 rgba(255, 255, 255, .05);
+  color: var(--text); padding: 16px 12px 12px;
+}
+html[data-theme="neo"] .brand { font-family: var(--mono); font-size: 13px; letter-spacing: .06em; padding: 4px 6px 12px; border-bottom: 1px dashed var(--line); }
+html[data-theme="neo"] .brand-mark {
+  width: 30px; height: 30px; border-radius: 8px; background: var(--lime); color: #000; font-family: var(--mono); font-weight: 800;
+  box-shadow: 0 0 0 4px rgba(212, 255, 63, .12), 0 0 24px rgba(212, 255, 63, .35);
+}
+html[data-theme="neo"] .btn-new {
+  background: transparent; border: 1px dashed var(--line-2); color: var(--text); border-radius: 12px;
+  font-family: var(--mono); font-size: 13px; letter-spacing: .04em; transition: all .18s;
+}
+html[data-theme="neo"] .btn-new:hover { border-style: solid; border-color: var(--lime); color: var(--lime); box-shadow: 0 0 20px -6px rgba(212, 255, 63, .6); background: rgba(212, 255, 63, .04); }
+html[data-theme="neo"] .btn-new span { color: var(--lime); }
+html[data-theme="neo"] .history-label { font-family: var(--mono); text-transform: uppercase; font-size: 10.5px; letter-spacing: .18em; color: var(--dim); }
+html[data-theme="neo"] .history-label::before { content: "// "; color: var(--lime); }
+html[data-theme="neo"] .history { counter-reset: sess; }
+html[data-theme="neo"] .history-item { counter-increment: sess; border-radius: 10px; border: 1px solid transparent; transition: all .15s; }
+html[data-theme="neo"] .history-item:hover { background: var(--panel); border-color: var(--line); }
+html[data-theme="neo"] .history-item.active { background: rgba(212, 255, 63, .06); border-color: rgba(212, 255, 63, .35); }
+html[data-theme="neo"] .history-open { display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: 10px; padding: 8px 6px 8px 10px; }
+html[data-theme="neo"] .history-open::before {
+  content: "S" counter(sess, decimal-leading-zero); grid-row: 1 / 3; align-self: center;
+  font-family: var(--mono); font-size: 10.5px; color: var(--dim); border: 1px solid var(--line); border-radius: 6px; padding: 2px 5px;
+}
+html[data-theme="neo"] .history-item.active .history-open::before { color: #000; background: var(--lime); border-color: var(--lime); }
+html[data-theme="neo"] .history-title { color: var(--text); font-size: 13.5px; }
+html[data-theme="neo"] .history-meta { font-family: var(--mono); font-size: 10.5px; color: var(--dim); }
+html[data-theme="neo"] .history-del { color: var(--dim); }
+html[data-theme="neo"] .history-del:hover { color: var(--danger); }
+html[data-theme="neo"] .history-empty { color: var(--dim); font-family: var(--mono); font-size: 12px; }
+html[data-theme="neo"] .dot { font-family: var(--mono); border-radius: 4px; }
+html[data-theme="neo"] .dot-pending { background: rgba(77, 226, 255, .12); color: var(--cyan); }
+html[data-theme="neo"] .dot-error { background: rgba(255, 77, 109, .14); color: var(--danger); }
+html[data-theme="neo"] .sidebar-foot { border-top: 1px dashed var(--line); color: var(--dim); font-size: 11.5px; }
+html[data-theme="neo"] .link-btn { color: var(--cyan); }
+
+/* ---------- 顶栏 ---------- */
+html[data-theme="neo"] .main { position: relative; }
+html[data-theme="neo"] .topbar { height: 64px; padding: 0 28px; border-bottom: 0; background: linear-gradient(var(--bg), rgba(6, 7, 11, 0)); }
+html[data-theme="neo"] .title-wrap { flex-direction: column; align-items: flex-start; gap: 1px; }
+html[data-theme="neo"] .title { font-family: var(--display); font-size: 17px; font-weight: 700; letter-spacing: .01em; }
+html[data-theme="neo"] .subtitle { display: block; font-family: var(--mono); font-size: 10.5px; letter-spacing: .14em; color: var(--dim); text-transform: uppercase; }
+html[data-theme="neo"] .subtitle::before { content: "● "; color: var(--lime); animation: neo-blink 2.4s steps(1) infinite; }
+@keyframes neo-blink { 50% { opacity: .2; } }
+html[data-theme="neo"] .mode-badge {
+  position: relative; overflow: hidden; font-family: var(--mono); font-size: 11px; letter-spacing: .1em;
+  background: #120d00; color: var(--warn); border: 1px solid rgba(255, 176, 32, .5); border-radius: 6px; padding: 2px 10px 2px 22px;
+}
+html[data-theme="neo"] .mode-badge::before {
+  content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 14px;
+  background: repeating-linear-gradient(-45deg, var(--warn) 0 4px, #120d00 4px 8px);
+}
+html[data-theme="neo"] .theme-switch { border: 1px solid var(--line-2); background: rgba(255, 255, 255, .03); border-radius: 999px; padding: 3px; gap: 2px; }
+html[data-theme="neo"] .theme-switch button {
+  background: transparent; color: var(--muted); border-radius: 999px; padding: 3px 12px; font-size: 12px; transition: all .15s;
+}
+html[data-theme="neo"] .theme-switch button:hover { color: var(--text); }
+html[data-theme="neo"] .theme-switch button[aria-pressed="true"] { background: var(--lime); color: #000; font-weight: 700; box-shadow: 0 0 16px -2px rgba(212, 255, 63, .55); }
+html[data-theme="neo"] .icon-btn { color: var(--text); }
+html[data-theme="neo"] .icon-btn:hover { background: var(--panel-2); }
+html[data-theme="neo"] .mock-banner {
+  margin: 0 28px; border: 1px solid rgba(255, 176, 32, .28); border-radius: 10px; color: #f5c97a; font-family: var(--mono); font-size: 11.5px;
+  background: linear-gradient(90deg, rgba(255, 176, 32, .1), rgba(255, 176, 32, .02)); padding: 6px 12px;
+}
+html[data-theme="neo"] .mock-banner strong { color: var(--warn); letter-spacing: .08em; }
+html[data-theme="neo"] .mock-banner code { background: transparent; border: 1px solid rgba(255, 176, 32, .3); color: var(--warn); border-radius: 4px; }
+
+/* ---------- 欢迎页 ---------- */
+html[data-theme="neo"] .welcome { position: relative; max-width: 980px; padding: 9vh 28px 20px; text-align: left; }
+html[data-theme="neo"] .welcome::before {
+  content: ""; position: absolute; z-index: -1; right: 4%; top: 2vh; width: 340px; height: 340px; border-radius: 50%;
+  background: conic-gradient(from 0deg, var(--lime), var(--cyan), var(--violet), var(--lime));
+  filter: blur(70px); opacity: .28; animation: neo-spin 18s linear infinite;
+}
+@keyframes neo-spin { to { transform: rotate(360deg); } }
+html[data-theme="neo"] .welcome-badge {
+  display: inline-flex; align-items: center; gap: 10px; font-family: var(--mono); font-size: 11.5px; letter-spacing: .12em;
+  color: var(--lime); border: 1px solid rgba(212, 255, 63, .3); background: rgba(212, 255, 63, .05); border-radius: 4px; padding: 5px 10px; margin-bottom: 22px;
+}
+html[data-theme="neo"] .welcome-badge::before { content: "SYS.ONLINE"; color: #000; background: var(--lime); padding: 0 6px; border-radius: 2px; font-weight: 700; }
+html[data-theme="neo"] .pulse { display: none; }
+html[data-theme="neo"] .welcome h2 {
+  font-family: var(--display); font-size: clamp(44px, 6.4vw, 84px); line-height: 1.02; font-weight: 800; letter-spacing: -.035em; margin: 0 0 18px;
+  background: linear-gradient(100deg, #fff 0%, #fff 38%, var(--lime) 62%, var(--cyan) 82%, var(--violet) 100%);
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+html[data-theme="neo"] .welcome > p { color: var(--muted); font-size: 15.5px; max-width: 600px; margin: 0 0 40px; border-left: 2px solid var(--lime); padding-left: 14px; }
+html[data-theme="neo"] .examples { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0; counter-reset: ex; border: 1px solid var(--line); border-radius: 16px; overflow: hidden; background: rgba(10, 12, 18, .55); backdrop-filter: blur(10px); }
+html[data-theme="neo"] .example {
+  counter-increment: ex; position: relative; display: flex; flex-direction: column; gap: 12px; min-height: 176px;
+  background: transparent; border: 0; border-radius: 0; padding: 20px 20px 18px; color: var(--text); transition: background .2s;
+}
+html[data-theme="neo"] .example + .example { border-left: 1px solid var(--line); }
+html[data-theme="neo"] .example::before { content: counter(ex, decimal-leading-zero); font-family: var(--mono); font-size: 34px; font-weight: 300; line-height: 1; color: var(--dim); transition: color .2s; }
+html[data-theme="neo"] .example:hover { background: rgba(212, 255, 63, .05); }
+html[data-theme="neo"] .example:hover::before { color: var(--lime); }
+html[data-theme="neo"] .example::after { content: ""; position: absolute; left: 0; bottom: 0; height: 2px; width: 0; background: var(--lime); transition: width .3s ease; }
+html[data-theme="neo"] .example:hover::after { width: 100%; }
+html[data-theme="neo"] .example-tag { display: block; font-family: var(--mono); font-size: 10.5px; letter-spacing: .16em; color: var(--cyan); text-transform: uppercase; }
+html[data-theme="neo"] .example-q { font-size: 14.5px; line-height: 1.6; color: #cfd3de; flex: 1; }
+html[data-theme="neo"] .example-go { display: block; position: absolute; top: 18px; right: 18px; font-size: 18px; color: var(--dim); transition: all .2s; }
+html[data-theme="neo"] .example:hover .example-go { color: var(--lime); transform: translate(3px, -3px) rotate(-45deg); }
+html[data-theme="neo"] .welcome-tips { display: flex; flex-wrap: wrap; gap: 22px; margin-top: 22px; font-family: var(--mono); font-size: 11.5px; color: var(--dim); }
+html[data-theme="neo"] kbd { background: var(--panel-2); border: 1px solid var(--line-2); border-radius: 4px; padding: 0 6px; color: var(--text); font-size: 11px; }
+
+/* ---------- 对话：Q / A 编号 ---------- */
+html[data-theme="neo"] .thread-inner { counter-reset: turn; padding: 24px 28px 48px; }
+html[data-theme="neo"] .turn-sep { display: none; }
+html[data-theme="neo"] .msg { margin: 0; }
+html[data-theme="neo"] .msg-user { counter-increment: turn; justify-content: flex-start; margin-top: 44px; }
+html[data-theme="neo"] .thread-inner > .msg-user:first-child { margin-top: 8px; }
+html[data-theme="neo"] .msg-user .bubble { background: none; border-radius: 0; padding: 0; max-width: 100%; box-shadow: none; }
+html[data-theme="neo"] .msg-user .bubble::before {
+  content: "Q." counter(turn, decimal-leading-zero) "  //  QUERY"; display: block; margin-bottom: 8px;
+  font-family: var(--mono); font-size: 11px; letter-spacing: .16em; color: var(--lime);
+}
+html[data-theme="neo"] .q-text { font-family: var(--display); font-size: clamp(20px, 2.2vw, 27px); line-height: 1.35; font-weight: 650; letter-spacing: -.01em; color: #fff; }
+html[data-theme="neo"] .q-ctx { color: var(--muted); font-family: var(--mono); font-size: 12px; }
+html[data-theme="neo"] .q-ctx pre { background: var(--panel); border: 1px solid var(--line); color: #cfd3de; border-radius: 8px; }
+html[data-theme="neo"] .chip { background: transparent; border: 1px solid rgba(77, 226, 255, .35); color: var(--cyan); border-radius: 4px; font-family: var(--mono); font-size: 11px; }
+
+html[data-theme="neo"] .avatar { display: none; }
+html[data-theme="neo"] .msg-bot { margin-top: 16px; }
+html[data-theme="neo"] .msg-bot .bot-body {
+  position: relative; background: rgba(12, 14, 21, .72); backdrop-filter: blur(14px);
+  border: 1px solid var(--line); border-radius: 4px 18px 18px 18px; padding: 18px 24px 18px;
+  box-shadow: 0 40px 80px -50px rgba(0, 0, 0, .9);
+}
+html[data-theme="neo"] .msg-bot .bot-body::before {
+  content: "A." counter(turn, decimal-leading-zero) "  //  RESPONSE"; display: block; margin-bottom: 14px; padding-bottom: 10px; border-bottom: 1px dashed var(--line);
+  font-family: var(--mono); font-size: 11px; letter-spacing: .16em; color: var(--cyan); grid-area: label;
+}
+/* 角标 */
+html[data-theme="neo"] .msg-bot .bot-body::after {
+  content: ""; position: absolute; right: -1px; top: -1px; width: 22px; height: 22px; pointer-events: none;
+  border-top: 2px solid var(--lime); border-right: 2px solid var(--lime); border-top-right-radius: 18px;
+}
+
+/* 宽屏双栏的结构在 layout-rail.css，这里只管前卫风格的分隔线 */
+@media (min-width: 1180px) {
+  html[data-theme="neo"] .bot-body:has(.markdown) > .sources { border-top: 0; border-left: 1px dashed var(--line); padding: 0 0 0 20px; margin-top: 0; }
+}
+
+/* 等待：扫描 */
+html[data-theme="neo"] .msg-bot.pending .bot-body { border-color: rgba(77, 226, 255, .3); overflow: hidden; }
+html[data-theme="neo"] .msg-bot.pending .bot-body::after { border-color: var(--cyan); animation: neo-blink 1s steps(1) infinite; }
+html[data-theme="neo"] .waiting { font-family: var(--mono); font-size: 13px; color: var(--text); gap: 12px; }
+html[data-theme="neo"] .waiting > span:nth-child(2)::after { content: "▍"; color: var(--lime); margin-left: 2px; animation: neo-blink 1s steps(1) infinite; }
+html[data-theme="neo"] .spinner { width: 14px; height: 14px; border-radius: 2px; border: 0; background: var(--lime); animation: neo-cube 1.2s ease-in-out infinite; }
+@keyframes neo-cube { 0%, 100% { transform: rotate(0) scale(1); } 50% { transform: rotate(180deg) scale(.6); border-radius: 50%; } }
+html[data-theme="neo"] .elapsed { font-family: var(--mono); font-size: 11.5px; color: var(--cyan); border: 1px solid rgba(77, 226, 255, .3); border-radius: 4px; padding: 0 8px; }
+html[data-theme="neo"] .waiting-hint { font-family: var(--mono); font-size: 11.5px; color: var(--dim); }
+html[data-theme="neo"] .skeleton { display: grid; gap: 10px; margin-top: 18px; position: relative; }
+html[data-theme="neo"] .skeleton span {
+  display: block; height: 8px; border-radius: 2px; background: linear-gradient(90deg, rgba(255, 255, 255, .04) 0 40%, rgba(212, 255, 63, .35) 50%, rgba(255, 255, 255, .04) 60% 100%);
+  background-size: 250% 100%; animation: neo-scan 1.6s linear infinite;
+}
+html[data-theme="neo"] .skeleton span:nth-child(2) { width: 78%; animation-delay: .15s; }
+html[data-theme="neo"] .skeleton span:nth-child(3) { width: 52%; animation-delay: .3s; }
+@keyframes neo-scan { from { background-position: 120% 0; } to { background-position: -120% 0; } }
+
+/* 错误 */
+html[data-theme="neo"] .msg-bot .bot-body:has(.error-card) { padding: 0; border: 0; background: none; backdrop-filter: none; box-shadow: none; }
+html[data-theme="neo"] .msg-bot .bot-body:has(.error-card)::before { margin-bottom: 10px; border-bottom: 0; padding-bottom: 0; color: var(--danger); }
+html[data-theme="neo"] .msg-bot .bot-body:has(.error-card)::after { display: none; }
+html[data-theme="neo"] .error-card {
+  position: relative; overflow: hidden; background: rgba(255, 77, 109, .06); border: 1px solid rgba(255, 77, 109, .45); border-radius: 4px 18px 18px 18px; padding: 22px 22px 18px;
+}
+html[data-theme="neo"] .error-card::before { content: ""; position: absolute; left: 0; right: 0; top: 0; height: 5px; background: repeating-linear-gradient(-45deg, var(--danger) 0 6px, transparent 6px 12px); }
+html[data-theme="neo"] .error-card.aborted { background: var(--panel); border-color: var(--line-2); }
+html[data-theme="neo"] .error-card.aborted::before { background: repeating-linear-gradient(-45deg, var(--dim) 0 6px, transparent 6px 12px); }
+html[data-theme="neo"] .err-title { font-family: var(--mono); letter-spacing: .1em; color: var(--danger); text-transform: uppercase; }
+html[data-theme="neo"] .error-card.aborted .err-title { color: var(--text); }
+html[data-theme="neo"] .err-msg { color: var(--text); }
+html[data-theme="neo"] .err-meta, html[data-theme="neo"] .err-id { font-family: var(--mono); font-size: 11.5px; color: var(--muted); }
+html[data-theme="neo"] .err-id code { background: transparent; border-color: var(--line-2); color: var(--text); }
+
+/* 按钮 */
+html[data-theme="neo"] .btn { border-radius: 8px; background: transparent; border-color: var(--line-2); color: var(--text); font-family: var(--mono); font-size: 13px; letter-spacing: .04em; transition: all .15s; }
+html[data-theme="neo"] .btn-sm { font-size: 12px; }
+html[data-theme="neo"] .btn-ghost:hover:not(:disabled) { background: var(--panel-2); border-color: var(--muted); }
+html[data-theme="neo"] .btn-primary { background: var(--lime); border-color: var(--lime); color: #000; font-weight: 700; }
+html[data-theme="neo"] .btn-primary:hover:not(:disabled) { background: #e2ff7a; box-shadow: 0 0 24px -4px rgba(212, 255, 63, .7); }
+html[data-theme="neo"] .btn-primary:disabled { background: #2a2f22; border-color: #2a2f22; color: #6d7457; opacity: 1; }
+html[data-theme="neo"] .mini-btn { background: transparent; border-color: var(--line-2); color: var(--muted); font-family: var(--mono); font-size: 11px; border-radius: 4px; }
+html[data-theme="neo"] .mini-btn:hover { color: var(--lime); border-color: var(--lime); }
+html[data-theme="neo"] .mini-btn.ok { color: var(--lime); border-color: var(--lime); }
+
+/* ---------- Markdown ---------- */
+html[data-theme="neo"] .markdown { color: #d3d7e1; font-size: 15px; line-height: 1.78; }
+html[data-theme="neo"] .markdown strong { color: #fff; }
+html[data-theme="neo"] .markdown h1, html[data-theme="neo"] .markdown h2, html[data-theme="neo"] .markdown h3, html[data-theme="neo"] .markdown h4 { color: #fff; font-family: var(--display); letter-spacing: -.01em; }
+html[data-theme="neo"] .markdown h2::before, html[data-theme="neo"] .markdown h3::before { content: "# "; color: var(--lime); font-family: var(--mono); font-weight: 400; }
+html[data-theme="neo"] .markdown ol { list-style: none; counter-reset: li; padding-left: 2.2em; }
+html[data-theme="neo"] .markdown ol > li { counter-increment: li; position: relative; }
+html[data-theme="neo"] .markdown ol > li::before { content: counter(li, decimal-leading-zero); position: absolute; left: -2.2em; top: .2em; font-family: var(--mono); font-size: 11px; color: var(--lime); border: 1px solid rgba(212, 255, 63, .35); border-radius: 3px; padding: 0 3px; line-height: 1.5; }
+html[data-theme="neo"] .markdown ul > li::marker { content: "▹ "; color: var(--cyan); }
+html[data-theme="neo"] .markdown blockquote { border-left: 2px solid var(--lime); background: linear-gradient(90deg, rgba(212, 255, 63, .07), transparent); color: #c9d0b4; border-radius: 0 8px 8px 0; padding: 8px 14px; }
+html[data-theme="neo"] .markdown blockquote > :last-child { margin-bottom: 0; }
+html[data-theme="neo"] .markdown a { color: var(--cyan); text-decoration: none; border-bottom: 1px dashed rgba(77, 226, 255, .5); }
+html[data-theme="neo"] .markdown a:hover { color: #fff; border-bottom-style: solid; }
+html[data-theme="neo"] .markdown .unsafe-link { color: var(--danger); }
+html[data-theme="neo"] .markdown :not(pre) > code { background: rgba(77, 226, 255, .08); border: 1px solid rgba(77, 226, 255, .18); color: #9eefff; border-radius: 4px; }
+html[data-theme="neo"] .markdown hr { border-top: 1px dashed var(--line-2); }
+html[data-theme="neo"] .table-wrap { border: 1px solid var(--line); border-radius: 10px; background: rgba(0, 0, 0, .25); }
+html[data-theme="neo"] .markdown table { width: max-content; min-width: 100%; }
+html[data-theme="neo"] .markdown th {
+  background: transparent; color: var(--muted); font-family: var(--mono); font-size: 11px; font-weight: 500; letter-spacing: .12em; text-transform: uppercase;
+  border-bottom: 1px solid rgba(212, 255, 63, .45);
+}
+html[data-theme="neo"] .markdown th, html[data-theme="neo"] .markdown td { border-color: var(--line); overflow-wrap: normal; word-break: normal; max-width: 420px; }
+html[data-theme="neo"] .markdown td code { white-space: nowrap; }
+html[data-theme="neo"] .markdown tbody tr:hover td { background: rgba(255, 255, 255, .03); }
+
+/* 代码块 */
+html[data-theme="neo"] .code-block { position: relative; background: #000; border: 1px solid var(--line); border-radius: 10px; box-shadow: inset 2px 0 0 var(--lime); }
+html[data-theme="neo"] .code-head { background: transparent; border-bottom: 1px dashed var(--line); padding: 6px 8px 6px 16px; }
+html[data-theme="neo"] .code-lang { font-family: var(--mono); font-size: 10.5px; letter-spacing: .16em; text-transform: uppercase; color: var(--lime); }
+html[data-theme="neo"] .code-lang::before { content: "<"; color: var(--dim); }
+html[data-theme="neo"] .code-lang::after { content: " />"; color: var(--dim); }
+html[data-theme="neo"] .copy-code { font-family: var(--mono); font-size: 11px; color: var(--muted); border-radius: 4px; }
+html[data-theme="neo"] .copy-code:hover { color: #000; background: var(--lime); border-color: var(--lime); }
+html[data-theme="neo"] .copy-code.ok { color: var(--lime); }
+html[data-theme="neo"] .code-block pre { padding: 14px 18px; }
+html[data-theme="neo"] .code-block pre code.hljs { background: transparent; padding: 0; color: #e6edf3; display: block; overflow: visible; }
+
+/* ---------- 证据（引用） ---------- */
+html[data-theme="neo"] .sources { border-top: 1px dashed var(--line); margin-top: 18px; padding-top: 14px; }
+html[data-theme="neo"] .sources-title { font-family: var(--mono); font-size: 11px; letter-spacing: .16em; color: var(--lime); text-transform: uppercase; margin-bottom: 12px; }
+html[data-theme="neo"] .sources-title::before { content: "EVIDENCE // "; color: var(--muted); }
+html[data-theme="neo"] .sources-none { font-family: var(--mono); font-size: 12px; color: var(--warn); border: 1px dashed rgba(255, 176, 32, .4); border-radius: 8px; padding: 8px 12px; }
+html[data-theme="neo"] .source-list { list-style: none; padding: 0; counter-reset: src; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 8px; }
+html[data-theme="neo"] .source {
+  counter-increment: src; position: relative; min-width: 0; padding: 10px 12px 10px 14px; border-radius: 8px;
+  background: rgba(255, 255, 255, .025); border: 1px solid var(--line); transition: border-color .15s, background .15s, transform .15s;
+}
+html[data-theme="neo"] .source::before { content: "[" counter(src, decimal-leading-zero) "]"; display: block; font-family: var(--mono); font-size: 10.5px; color: var(--dim); margin-bottom: 2px; }
+html[data-theme="neo"] .source:hover { border-color: rgba(212, 255, 63, .45); background: rgba(212, 255, 63, .03); transform: translateX(2px); }
+html[data-theme="neo"] .source:hover::before { color: var(--lime); }
+html[data-theme="neo"] .source-head { font-size: 13.5px; color: var(--text); font-weight: 500; }
+html[data-theme="neo"] .source-head a { color: #fff; text-decoration: none; border-bottom: 1px dashed rgba(255, 255, 255, .3); }
+html[data-theme="neo"] .source-head a:hover { color: var(--lime); border-color: var(--lime); }
+html[data-theme="neo"] .kind { background: transparent; border: 1px solid rgba(77, 226, 255, .4); color: var(--cyan); font-family: var(--mono); font-size: 10px; letter-spacing: .08em; border-radius: 3px; }
+html[data-theme="neo"] .source-meta { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+html[data-theme="neo"] .source-meta .repo { color: var(--violet); }
+html[data-theme="neo"] .source-meta .loc { background: transparent; border: 0; padding: 0; color: #9eefff; }
+html[data-theme="neo"] .snippet summary { font-family: var(--mono); font-size: 11px; color: var(--dim); }
+html[data-theme="neo"] .snippet pre { background: #000; border: 1px solid var(--line); color: #cfd3de; }
+html[data-theme="neo"] .source-warn { font-family: var(--mono); font-size: 11px; color: var(--warn); }
+html[data-theme="neo"] .source-warn::before { content: "! "; }
+
+html[data-theme="neo"] .answer-foot { margin-top: 18px; padding-top: 12px; border-top: 1px dashed var(--line); }
+html[data-theme="neo"] .foot-meta { font-family: var(--mono); font-size: 11px; color: var(--dim); }
+html[data-theme="neo"] .foot-meta code { color: var(--muted); }
+
+/* ---------- 命令行式输入栏 ---------- */
+html[data-theme="neo"] .composer { padding: 6px 28px 22px; background: linear-gradient(rgba(6, 7, 11, 0), var(--bg) 26px); }
+html[data-theme="neo"] .composer-box {
+  position: relative; border: 1px solid transparent; border-radius: 16px; padding: 14px 16px 10px 44px;
+  background:
+    linear-gradient(rgba(11, 13, 20, .94), rgba(11, 13, 20, .94)) padding-box,
+    linear-gradient(110deg, var(--line-2), var(--line-2) 35%, var(--lime) 48%, var(--cyan) 55%, var(--line-2) 68%, var(--line-2)) border-box;
+  background-size: 100% 100%, 300% 100%; background-position: 0 0, 100% 0;
+  box-shadow: 0 30px 60px -30px rgba(0, 0, 0, .9);
+  transition: box-shadow .2s;
+  animation: neo-border 6s linear infinite;
+}
+@keyframes neo-border { to { background-position: 0 0, -200% 0; } }
+html[data-theme="neo"] .composer-box:focus-within { box-shadow: 0 30px 60px -30px rgba(0, 0, 0, .9), 0 0 0 4px rgba(212, 255, 63, .08), 0 0 40px -12px rgba(212, 255, 63, .45); }
+html[data-theme="neo"] .composer-box::before { content: "›_"; position: absolute; left: 16px; top: 14px; font-family: var(--mono); font-weight: 700; color: var(--lime); font-size: 15px; line-height: 1.55; }
+html[data-theme="neo"] .composer-box.busy { animation-duration: 1.5s; }
+html[data-theme="neo"] .composer-box.busy::before { color: var(--cyan); }
+html[data-theme="neo"] .composer-box textarea { color: var(--text); caret-color: var(--lime); }
+html[data-theme="neo"] .composer-box textarea::placeholder { color: var(--dim); }
+html[data-theme="neo"] #question { font-size: 15px; }
+html[data-theme="neo"] .composer-box.busy textarea { color: var(--muted); }
+html[data-theme="neo"] .ctx summary { font-family: var(--mono); font-size: 11.5px; color: var(--muted); letter-spacing: .04em; }
+html[data-theme="neo"] .ctx summary:hover { color: var(--lime); }
+html[data-theme="neo"] .ctx-count { color: var(--cyan); }
+html[data-theme="neo"] .ctx textarea { background: rgba(0, 0, 0, .35); border-color: var(--line) !important; border-radius: 8px; font-family: var(--mono); font-size: 12.5px; }
+html[data-theme="neo"] .composer-hint { font-family: var(--mono); font-size: 11px; color: var(--dim); }
+html[data-theme="neo"] .char-count { font-family: var(--mono); }
+html[data-theme="neo"] #sendBtn { padding: 7px 16px; border-radius: 10px; }
+html[data-theme="neo"] #sendBtn::after { content: " ↵"; }
+html[data-theme="neo"] .toast { background: #0b0d14; border: 1px solid var(--lime); color: var(--lime); font-family: var(--mono); font-size: 12px; border-radius: 6px; box-shadow: 0 0 30px -8px rgba(212, 255, 63, .5); }
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-theme="neo"] .app::before, html[data-theme="neo"] .app::after, html[data-theme="neo"] .welcome::before,
+  html[data-theme="neo"] .composer-box, html[data-theme="neo"] .skeleton span, html[data-theme="neo"] .subtitle::before { animation: none; }
+}
+
+/* ---------- 窄屏 ---------- */
+@media (max-width: 820px) {
+  html[data-theme="neo"] .sidebar { margin: 0; top: 8px; bottom: 8px; left: 8px; height: auto; transform: translateX(calc(-100% - 16px)); }
+  html[data-theme="neo"] .app.sidebar-open .sidebar { transform: none; }
+  html[data-theme="neo"] .scrim { background: rgba(0, 0, 0, .6); backdrop-filter: blur(3px); }
+  html[data-theme="neo"] .topbar { padding: 0 8px; height: 56px; }
+  html[data-theme="neo"] .subtitle { display: none; }
+  html[data-theme="neo"] .theme-switch button { padding: 3px 8px; }
+  html[data-theme="neo"] .mock-banner { margin: 0 10px; }
+  html[data-theme="neo"] .mock-cmds { display: none; }
+  html[data-theme="neo"] .welcome { padding: 5vh 16px 16px; }
+  html[data-theme="neo"] .welcome::before { width: 220px; height: 220px; right: -40px; }
+  html[data-theme="neo"] .examples { grid-template-columns: 1fr; }
+  html[data-theme="neo"] .example { min-height: 0; padding: 14px 16px; gap: 6px; }
+  html[data-theme="neo"] .example + .example { border-left: 0; border-top: 1px solid var(--line); }
+  html[data-theme="neo"] .example::before { font-size: 20px; }
+  html[data-theme="neo"] .thread-inner { padding: 14px 12px 28px; }
+  html[data-theme="neo"] .msg-user { margin-top: 32px; }
+  html[data-theme="neo"] .msg-bot .bot-body { padding: 14px 14px 14px; }
+  html[data-theme="neo"] .markdown td, html[data-theme="neo"] .markdown th { max-width: 240px; padding: 7px 10px; }
+  html[data-theme="neo"] .source-list { grid-template-columns: 1fr; }
+  html[data-theme="neo"] .composer { padding: 6px 8px calc(10px + env(safe-area-inset-bottom)); }
+  html[data-theme="neo"] .composer-box { padding: 12px 12px 8px 38px; }
+  html[data-theme="neo"] .composer-box::before { left: 12px; top: 12px; }
+  html[data-theme="neo"] .composer-row { row-gap: 4px; margin-top: 4px; }
+}

@@ -1,0 +1,17 @@
+/* 宽屏（≥1180px）「回答 | 来源」双栏布局，前卫与默认风格共用 */
+@media (min-width: 1180px) {
+  html:is([data-theme="neo"], [data-theme="apple"]) .msg-bot .bot-body:has(.markdown) {
+    display: grid; grid-template-columns: minmax(0, 1fr) 300px; column-gap: 28px;
+    grid-template-areas: "label label" "status src" "md src" "foot src";
+    grid-template-rows: auto auto 1fr auto;
+  }
+  html:is([data-theme="neo"], [data-theme="apple"]) .bot-body:has(.markdown) > .answer-status { grid-area: status; }
+  html:is([data-theme="neo"], [data-theme="apple"]) .bot-body:has(.markdown) > .markdown { grid-area: md; }
+  html:is([data-theme="neo"], [data-theme="apple"]) .bot-body:has(.markdown) > .sources { grid-area: src; align-self: start; position: sticky; top: 12px; margin-top: 0; }
+  html:is([data-theme="neo"], [data-theme="apple"]) .bot-body:has(.markdown) > .answer-foot { grid-area: foot; align-self: end; }
+  html:is([data-theme="neo"], [data-theme="apple"]) .source-list { grid-template-columns: 1fr !important; }
+  /* 等待中：右栏显示来源占位 */
+  html[data-theme="apple"] .msg-bot .bot-body:has(.src-wait) { display: grid; grid-template-columns: minmax(0, 1fr) 300px; column-gap: 28px; }
+  html[data-theme="apple"] .bot-body:has(.src-wait) > * { grid-column: 1; }
+  html[data-theme="apple"] .bot-body:has(.src-wait) > .src-wait { grid-column: 2; grid-row: 1 / span 3; align-self: start; }
+}

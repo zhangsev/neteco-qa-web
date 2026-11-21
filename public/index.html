@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>SPMS 技术问答</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="vendor/hljs-github.css">
+  <link rel="stylesheet" href="css/app.css">
+  <link rel="stylesheet" href="vendor/hljs-github-dark.scoped.css">
+  <link rel="stylesheet" href="css/theme-modern.css">
+  <link rel="stylesheet" href="css/theme-neo.css">
+  <link rel="stylesheet" href="css/theme-apple.css">
+  <link rel="stylesheet" href="css/layout-rail.css">
+  <script src="config.js"></script>
+  <script src="js/theme-boot.js"></script>
+  <script type="module" src="js/app.js"></script>
+</head>
+<body>
+  <div class="app" id="app">
+    <aside class="sidebar" id="sidebar" aria-label="对话列表">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">S</span>
+        <span class="brand-name">SPMS 技术问答</span>
+      </div>
+      <button type="button" class="btn-new" id="newChat">
+        <span aria-hidden="true">＋</span> 新建对话
+      </button>
+      <div class="history-label">本页对话</div>
+      <nav class="history" id="historyList"></nav>
+      <div class="sidebar-foot">
+        <p id="storageNote">对话只保存在当前浏览器标签页，关闭标签页后自动清除，不做长期保存。</p>
+        <button type="button" class="link-btn" id="clearAll">清空全部对话</button>
+      </div>
+    </aside>
+    <div class="scrim" id="scrim" hidden></div>
+
+    <main class="main">
+      <header class="topbar">
+        <button type="button" class="icon-btn menu-btn" id="menuBtn" aria-label="打开对话列表" aria-controls="sidebar" aria-expanded="false">
+          <span aria-hidden="true">☰</span>
+        </button>
+        <div class="title-wrap">
+          <h1 class="title">SPMS 技术问答</h1>
+          <span class="subtitle">知识库 · 源码 · 内网智能问答</span>
+        </div>
+        <span class="mode-badge" id="modeBadge" hidden>模拟模式</span>
+        <div class="theme-switch" role="group" aria-label="界面风格">
+          <button type="button" data-theme-value="apple" aria-pressed="false">默认</button>
+          <button type="button" data-theme-value="modern" aria-pressed="false">经典</button>
+        </div>
+        <button type="button" class="icon-btn new-mini" id="newChatMini" aria-label="新建对话"><span aria-hidden="true">＋</span></button>
+      </header>
+      <div class="mock-banner" id="mockBanner" hidden></div>
+
+      <section class="thread" id="thread" aria-live="polite"></section>
+
+      <footer class="composer">
+        <form class="composer-box" id="askForm" autocomplete="off">
+          <label class="sr-only" for="question">问题</label>
+          <textarea id="question" rows="1" placeholder="输入关于 SPMS 的技术问题，Enter 发送，Shift+Enter 换行"></textarea>
+          <details class="ctx" id="ctxBox">
+            <summary>补充信息 / 链接 <span class="ctx-count" id="ctxCount"></span></summary>
+            <label class="sr-only" for="context">补充信息</label>
+            <textarea id="context" rows="3" placeholder="可粘贴告警内容、日志片段、版本号、相关文档链接（每行一个），会随问题一起提交。"></textarea>
+            <div class="ctx-links" id="ctxLinks"></div>
+          </details>
+          <div class="composer-row">
+            <div class="composer-hint" id="composerHint">
+              每次提问独立处理，后端看不到本对话之前的问答。追问时请写明必要上下文。
+              <button type="button" class="link-btn" id="carryPrev" hidden>带上上一轮</button>
+            </div>
+            <span class="char-count" id="charCount"></span>
+            <button type="button" class="btn btn-ghost" id="stopBtn" hidden>停止</button>
+            <button type="submit" class="btn btn-primary" id="sendBtn">发送</button>
+          </div>
+        </form>
+      </footer>
+    </main>
+  </div>
+  <noscript>此页面需要启用 JavaScript。</noscript>
+</body>
+</html>

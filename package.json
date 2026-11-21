@@ -1,0 +1,18 @@
+{
+  "name": "neteco-qa-web",
+  "version": "0.1.0",
+  "private": true,
+  "description": "SPMS 内网技术问答网页（前端 + 开发服务器，零运行时依赖）",
+  "type": "module",
+  "engines": { "node": ">=18" },
+  "scripts": {
+    "dev": "node server.mjs --mode mock",
+    "dev:api-mock": "node server.mjs --mode real --mock-api",
+    "dev:proxy": "node server.mjs --mode real --proxy ${API_TARGET:-http://127.0.0.1:8090}",
+    "build": "node scripts/build.mjs",
+    "preview": "node server.mjs --root dist --mock-api",
+    "test": "node --test tests/adapter.test.mjs",
+    "e2e": "node tests/e2e.mjs",
+    "vendor": "sh scripts/vendor.sh"
+  }
+}
