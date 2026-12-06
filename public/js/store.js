@@ -1,9 +1,9 @@
-// 对话历史存储（加固版 v2）：
+// 对话历史存储（加固版 v3）：
 // 1. 本地存储：默认使用 localStorage 持久保存；config.localPersist=false 时退回 sessionStorage 且默认关闭按 IP 服务端同步。
-// 2. 服务端按固定 IP 增量同步（探测 GET /api/history 可用时启用，严格 3 秒超时保护，不等待后台补传队列）：
-//    - 仅由服务端 /api/ask 写入 pending 状态；前端只通过 PUT /api/history/turn 同步已完成/失败轮次。
-//    - 发送队列按对象引用出队，防止异步发送期间 clearAll/remove/覆盖入队误删新操作。
-//    - 仅在服务端 2xx 确认后才标记 _synced=true；永久性 4xx（除 408/429）转入 neteco-qa:sync-dead 死信队列，不阻塞后续同步且不丢本地记录。
+// 2. 服务端按固定 IP 增量同步（探测 GET /api/history 可用时启用，严格 3 秒超时保护，不阻塞等待后台队列）：
+//    - 仅由服务端 /api/ask 写入 pending 状态；前端只通过 PUT /api/history/turn 同步终态轮次。
+//    - 发送队列共享 activeFlush Promise 并按对象引用出队，合并远端数据时自动过滤待执行的 clear_all / del_conv / del_turn 墓碑，杜绝删除项复活。
+//    - 仅 400/413/422 记入死信队列；404/405（后端回滚）自动降级为本机保存并保留待同步队列；5xx/网络异常采用指数退避定时器 + online 事件自动重传。
 
 import { normalizeSources } from './api.js';
 
@@ -15,6 +15,8 @@ const MAX_CONVERSATIONS = 30;
 const INIT_TIMEOUT_MS = 3000;
 const REFRESH_TIMEOUT_MS = 5000;
 const SYNC_OP_TIMEOUT_MS = 10000;
+const RETRY_BASE_MS = 2000;
+const RETRY_MAX_MS = 60000;
 
 const uid = (p) => p + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 
@@ -43,8 +45,25 @@ export function canAcceptTurnUpdate(existingTurn, incomingTurn, { retry = false 
   return true;
 }
 
-function isPermanentClientError(status) {
-  return status >= 400 && status < 500 && status !== 408 && status !== 429;
+function isDeadLetterStatus(status) {
+  return status === 400 || status === 413 || status === 422;
+}
+
+function isBackendMissingStatus(status) {
+  return status === 404 || status === 405;
+}
+
+function isDeleteOp(op) {
+  return op.key === 'clear_all' || op.key.startsWith('del_conv:') || op.key.startsWith('del_turn:');
+}
+
+function trimPendingQueue(q) {
+  if (q.length <= 100) return q;
+  const deletes = q.filter(isDeleteOp);
+  const others = q.filter((op) => !isDeleteOp(op));
+  const keepOthersCount = Math.max(0, 100 - deletes.length);
+  const keptOthers = new Set(others.slice(-keepOthersCount));
+  return q.filter((op) => isDeleteOp(op) || keptOthers.has(op));
 }
 
 function normalizeTurnSourcesIfNeeded(cp, gitUrlTemplate) {
@@ -112,17 +131,23 @@ export function createStore(config = {}) {
   const initTimeoutMs = Number(config.initTimeoutMs) > 0 ? Number(config.initTimeoutMs) : INIT_TIMEOUT_MS;
   const refreshTimeoutMs = Number(config.refreshTimeoutMs) > 0 ? Number(config.refreshTimeoutMs) : REFRESH_TIMEOUT_MS;
   const syncOpTimeoutMs = Number(config.syncOpTimeoutMs) > 0 ? Number(config.syncOpTimeoutMs) : SYNC_OP_TIMEOUT_MS;
+  const retryBaseMs = Number(config.retryBaseMs) > 0 ? Number(config.retryBaseMs) : RETRY_BASE_MS;
+  const retryMaxMs = Number(config.retryMaxMs) > 0 ? Number(config.retryMaxMs) : RETRY_MAX_MS;
+  const autoRetry = config.autoRetry !== false;
   const gitUrlTemplate = typeof config.gitUrlTemplate === 'string' ? config.gitUrlTemplate.trim() : '';
   const onStatusChange = typeof config.onStatusChange === 'function' ? config.onStatusChange : null;
 
   let state = { conversations: [], activeId: null };
   let serverSynced = false;
+  let serverDowngraded = false;
   let syncError = false;
   let consecutiveSyncFails = 0;
   let clientIp = '';
   let pendingQueue = []; // [{ key, method, url, body, convId?, turnId? }]
   let deadQueue = [];    // [{ key, method, url, status, failedAt, convId?, turnId? }]
   let activeFlush = null;
+  let wakeRequested = false;
+  let retryTimer = null;
 
   // 公用电脑模式 (localPersist: false) 下主动清掉遗留的 localStorage 历史与同步队列确保隐私
   if (!localPersist && ls) {
@@ -171,11 +196,33 @@ export function createStore(config = {}) {
     } catch { /* 忽略 */ }
   }
 
+  function clearRetryTimer() {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  }
+
+  function scheduleRetry() {
+    if (!autoRetry || !serverSynced || !pendingQueue.length || retryTimer !== null) return;
+    const exp = Math.min(6, Math.max(0, consecutiveSyncFails - 1));
+    const delay = Math.min(retryMaxMs, retryBaseMs * (2 ** exp));
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      if (serverSynced && pendingQueue.length) void flushQueue();
+    }, delay);
+    if (retryTimer && typeof retryTimer.unref === 'function') retryTimer.unref();
+  }
+
   function saveQueue() {
     if (!primaryStore) return;
     try {
-      if (pendingQueue.length) primaryStore.setItem(SYNC_QUEUE_KEY, JSON.stringify(pendingQueue.slice(-100)));
-      else primaryStore.removeItem(SYNC_QUEUE_KEY);
+      if (pendingQueue.length) {
+        pendingQueue = trimPendingQueue(pendingQueue);
+        primaryStore.setItem(SYNC_QUEUE_KEY, JSON.stringify(pendingQueue));
+      } else {
+        primaryStore.removeItem(SYNC_QUEUE_KEY);
+      }
     } catch { /* 忽略 */ }
   }
 
@@ -208,6 +255,17 @@ export function createStore(config = {}) {
 
   function notifyStatus() {
     if (onStatusChange) onStatusChange();
+  }
+
+  function downgradeOnMissingEndpoint() {
+    clearRetryTimer();
+    if (serverSynced || !serverDowngraded) {
+      serverSynced = false;
+      serverDowngraded = true;
+      syncError = false;
+      consecutiveSyncFails = 0;
+      notifyStatus();
+    }
   }
 
   function setSyncFailureState(failed) {
@@ -281,9 +339,10 @@ export function createStore(config = {}) {
   function flushQueue() {
     if (!serverSynced || !pendingQueue.length) return Promise.resolve(true);
     if (activeFlush) return activeFlush;
+    clearRetryTimer();
     activeFlush = (async () => {
       try {
-        while (pendingQueue.length > 0) {
+        while (pendingQueue.length > 0 && serverSynced) {
           const op = pendingQueue[0];
           const res = await sendOneOp(op);
           const curIdx = pendingQueue.indexOf(op);
@@ -297,18 +356,30 @@ export function createStore(config = {}) {
             markSyncedOnSuccess(op);
             continue;
           }
-          if (isPermanentClientError(res.status)) {
-            // B3：413/400 等永久客户端错误移入死信队列，保留本地数据且不阻塞后续操作
+          if (isBackendMissingStatus(res.status)) {
+            // Should-fix #2：404/405 代表后端历史接口已回滚或未启用，保留队列并切换回本机保存
+            saveQueue();
+            downgradeOnMissingEndpoint();
+            return false;
+          }
+          if (isDeadLetterStatus(res.status)) {
+            // B3 & Should-fix #2：仅 400/413/422 移入死信队列，保留本地数据且不阻塞后续操作
             pendingQueue.splice(curIdx, 1);
             saveQueue();
             enqueueDead(op, res.status);
             continue;
           }
+          if (wakeRequested && serverSynced) {
+            wakeRequested = false;
+            continue;
+          }
           setSyncFailureState(true);
           saveQueue();
+          scheduleRetry();
           return false;
         }
         saveQueue();
+        clearRetryTimer();
         setSyncFailureState(false);
         return true;
       } finally {
@@ -316,6 +387,17 @@ export function createStore(config = {}) {
       }
     })();
     return activeFlush;
+  }
+
+  const onWindowOnline = () => {
+    if (!serverSynced || !pendingQueue.length) return;
+    clearRetryTimer();
+    consecutiveSyncFails = 0;
+    if (activeFlush) wakeRequested = true;
+    else void flushQueue();
+  };
+  if (typeof globalThis.window?.addEventListener === 'function') {
+    globalThis.window.addEventListener('online', onWindowOnline);
   }
 
   function syncOp(op) {
@@ -338,7 +420,40 @@ export function createStore(config = {}) {
     return !turn._synced || hasPendingTurnOp(convId, turn.id) || hasDeadTurnOp(convId, turn.id);
   }
 
-  function mergeRemoteAndLocal(remoteConvs, remoteActiveId) {
+  function isTurnTombstoned(convId, turnId) {
+    for (const op of pendingQueue) {
+      if (op.key === 'clear_all') return true;
+      if (op.key.startsWith('del_conv:') && (op.convId || op.key.slice(9)) === convId) return true;
+      if (op.key.startsWith('del_turn:')) {
+        const pair = (op.convId && op.turnId) ? `${op.convId}:${op.turnId}` : op.key.slice(9);
+        if (pair === `${convId}:${turnId}`) return true;
+      }
+    }
+    return false;
+  }
+
+  function filterRemoteByPendingTombstones(remoteConvs) {
+    if (pendingQueue.some((op) => op.key === 'clear_all')) return [];
+    const convTombs = new Set();
+    const turnTombs = new Set();
+    for (const op of pendingQueue) {
+      if (op.key.startsWith('del_conv:')) {
+        convTombs.add(op.convId || op.key.slice(9));
+      } else if (op.key.startsWith('del_turn:')) {
+        turnTombs.add((op.convId && op.turnId) ? `${op.convId}:${op.turnId}` : op.key.slice(9));
+      }
+    }
+    if (!convTombs.size && !turnTombs.size) return remoteConvs;
+    return remoteConvs
+      .filter((c) => !convTombs.has(c.id))
+      .map((c) => (turnTombs.size
+        ? { ...c, turns: c.turns.filter((t) => !turnTombs.has(`${c.id}:${t.id}`)) }
+        : c));
+  }
+
+  function mergeRemoteAndLocal(rawRemoteConvs, remoteActiveId) {
+    // Should-fix #1：先过滤尚未完成发送的本地删除/清空墓碑，防止并发 GET 让已删对话或轮次复活
+    const remoteConvs = filterRemoteByPendingTombstones(rawRemoteConvs);
     const remoteById = new Map(remoteConvs.map((c) => [c.id, c]));
     const unsyncedTurnsToUpload = [];
     const merged = [...remoteConvs];
@@ -403,14 +518,27 @@ export function createStore(config = {}) {
     localPersist,
     serverHistoryAllowed,
     get serverSynced() { return serverSynced; },
+    get serverDowngraded() { return serverDowngraded; },
     get syncError() { return syncError; },
     get syncDeadCount() { return deadQueue.length; },
+    get deadLetterReason() {
+      if (!deadQueue.length) return '';
+      return deadQueue.some((d) => d.status === 413) ? 'too_large' : 'bad_format';
+    },
+    get lastDeadStatus() { return deadQueue.length ? (deadQueue[deadQueue.length - 1].status || 400) : 0; },
     get pendingSyncCount() { return pendingQueue.length; },
     get clientIp() { return clientIp; },
     get conversations() { return state.conversations; },
     get active() { return state.conversations.find((c) => c.id === state.activeId) || state.conversations[0] || null; },
     get(id) { return state.conversations.find((c) => c.id === id) || null; },
     flushSyncQueue: flushQueue,
+
+    dispose() {
+      clearRetryTimer();
+      if (typeof globalThis.window?.removeEventListener === 'function') {
+        globalThis.window.removeEventListener('online', onWindowOnline);
+      }
+    },
 
     async initRemote() {
       if (!serverHistoryAllowed) return false;
@@ -425,11 +553,11 @@ export function createStore(config = {}) {
         const data = await res.json();
         if (!data || typeof data !== 'object' || !Array.isArray(data.conversations)) return false;
         serverSynced = true;
+        serverDowngraded = false;
         clientIp = String(data.ip || '');
         const remoteConvs = sanitizeLoadedConversations(data.conversations, { allowPending: true, gitUrlTemplate, synced: true });
         const toUpload = mergeRemoteAndLocal(remoteConvs, data.active_id);
 
-        // B3 & Should-fix #1：入队离线已完成轮次（成功后才标 _synced），且后台异步冲刷不阻塞 3 秒启动锁
         for (const { conv, turn } of toUpload) {
           enqueueOp({
             key: `turn:${conv.id}:${turn.id}`,
@@ -459,6 +587,10 @@ export function createStore(config = {}) {
           credentials: 'same-origin',
           cache: 'no-store',
         }, refreshTimeoutMs);
+        if (isBackendMissingStatus(res.status)) {
+          downgradeOnMissingEndpoint();
+          return false;
+        }
         if (!res.ok) return false;
         const data = await res.json();
         if (!data || !Array.isArray(data.conversations)) return false;
@@ -482,12 +614,17 @@ export function createStore(config = {}) {
           credentials: 'same-origin',
           cache: 'no-store',
         }, refreshTimeoutMs);
+        if (isBackendMissingStatus(res.status)) {
+          downgradeOnMissingEndpoint();
+          return false;
+        }
         if (!res.ok) return false;
         const data = await res.json();
         if (!data || typeof data !== 'object') return false;
         if (data.ip) clientIp = String(data.ip);
         if (data.turn && typeof data.turn === 'object') {
           const targetConvId = String(data.conversation_id || convId || '');
+          if (isTurnTombstoned(targetConvId, String(data.turn.id || turnId))) return true;
           let conv = api.get(targetConvId);
           const incoming = normalizeTurnSourcesIfNeeded({ ...data.turn, _synced: true }, gitUrlTemplate);
           if (!conv && targetConvId) {
@@ -520,7 +657,6 @@ export function createStore(config = {}) {
           return true;
         }
         if (data.turn === null) {
-          // 服务端找不到该单轮次时做一次全量对齐
           return api.refreshFromServer();
         }
         return false;
@@ -585,19 +721,20 @@ export function createStore(config = {}) {
     remove(id) {
       state.conversations = state.conversations.filter((c) => c.id !== id);
       if (state.activeId === id) state.activeId = state.conversations[0]?.id || null;
-      pendingQueue = pendingQueue.filter((op) => !op.key.startsWith(`turn:${id}:`));
+      pendingQueue = pendingQueue.filter((op) => !op.key.startsWith(`turn:${id}:`) && !op.key.startsWith(`del_turn:${id}:`));
       const hadDead = deadQueue.length;
       deadQueue = deadQueue.filter((op) => !op.key.startsWith(`turn:${id}:`));
       saveQueue();
       if (deadQueue.length !== hadDead) { saveDeadQueue(); notifyStatus(); }
       saveLocal();
       if (serverSynced) {
-        syncOp({ key: `del_conv:${id}`, method: 'DELETE', url: `${historyUrl}?id=${encodeURIComponent(id)}` });
+        syncOp({ key: `del_conv:${id}`, convId: id, method: 'DELETE', url: `${historyUrl}?id=${encodeURIComponent(id)}` });
       }
     },
 
     clearAll() {
       state = { conversations: [], activeId: null };
+      clearRetryTimer();
       pendingQueue = [];
       const hadDead = deadQueue.length > 0;
       deadQueue = [];
@@ -615,7 +752,6 @@ export function createStore(config = {}) {
 
     addTurn(convId, question, context, scope = null) {
       const c = api.get(convId);
-      // B2 & B3：pending 轮次仅写本地（_synced=false），服务端 pending 由 /api/ask 独占写入
       const t = { id: uid('t'), question, context, scope: scope || null, status: 'pending', startedAt: Date.now(), _synced: false };
       c.turns.push(t);
       if (c.turns.length === 1) c.title = question.split('\n')[0].slice(0, 40);
@@ -652,16 +788,18 @@ export function createStore(config = {}) {
       c.turns = c.turns.filter((x) => x.id !== turnId);
       if (c.turns.length === 0) c.title = '新对话';
       c.updatedAt = Date.now();
-      const wasSynced = Boolean(c._synced);
       pendingQueue = pendingQueue.filter((op) => op.key !== `turn:${convId}:${turnId}`);
       const hadDead = deadQueue.length;
       deadQueue = deadQueue.filter((op) => op.key !== `turn:${convId}:${turnId}`);
       saveQueue();
       if (deadQueue.length !== hadDead) { saveDeadQueue(); notifyStatus(); }
       saveLocal();
-      if (serverSynced && wasSynced) {
+      // Should-fix #4：服务端 /api/ask 可能已独立落盘该轮次，不再检查本地 c._synced，一律发送幂等 DELETE
+      if (serverSynced) {
         syncOp({
           key: `del_turn:${convId}:${turnId}`,
+          convId,
+          turnId,
           method: 'DELETE',
           url: `${historyUrl}/turn?conv=${encodeURIComponent(convId)}&turn=${encodeURIComponent(turnId)}`,
         });
@@ -687,7 +825,6 @@ export function createRemotePoller({
   let polling = false;
   let consecutiveErrors = 0;
   let timer = null;
-  // Should-fix #2：使用本机单调截止时间，避免服务端 startedAt 与客户端时钟偏差误判超时
   const deadline = nowFn() + timeoutMs + graceMs;
 
   const stopTimer = () => {

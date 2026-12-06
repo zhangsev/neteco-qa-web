@@ -282,9 +282,20 @@ function wrapTables(root) {
   }
 }
 
+function elapsedSecondsForTurn(t) {
+  const now = Date.now();
+  if (inflight && inflight.turnId === t.id && inflight.displayStartAt) {
+    return Math.max(0, Math.floor((now - inflight.displayStartAt) / 1000));
+  }
+  const diff = now - Number(t.startedAt || now);
+  const maxReasonable = (client.timeoutMs || 300000) + 60000;
+  if (diff < 0 || diff > maxReasonable) return 0;
+  return Math.floor(diff / 1000);
+}
+
 function renderAssistantTurn(conv, t) {
   if (t.status === 'pending') {
-    const secs = Math.max(0, Math.floor((Date.now() - t.startedAt) / 1000));
+    const secs = elapsedSecondsForTurn(t);
     return h('div', { class: 'msg msg-bot pending', dataset: { turn: t.id } },
       h('div', { class: 'avatar', 'aria-hidden': 'true' }, 'S'),
       h('div', { class: 'bot-body' },
@@ -412,7 +423,9 @@ function updateStorageStatusUI() {
       els.ipBadge.textContent = store.clientIp ? `终端 IP：${store.clientIp}` : '服务端同步已开启';
     }
     if (store.syncDeadCount > 0) {
-      els.storageNote.textContent = '部分较大记录无法同步到服务端，已仅保存在本机。';
+      els.storageNote.textContent = store.deadLetterReason === 'too_large'
+        ? '部分较大记录超出服务端上限（HTTP 413），已仅保存在本机。'
+        : `部分记录格式未通过服务端校验（HTTP ${store.lastDeadStatus || 400}），已仅保存在本机。`;
       els.storageNote.classList.add('sync-warn');
     } else if (store.syncError) {
       els.storageNote.textContent = '服务端同步失败，记录暂存本机（网络恢复后自动重传）。';
@@ -423,13 +436,18 @@ function updateStorageStatusUI() {
     }
   } else {
     if (els.ipBadge) els.ipBadge.hidden = true;
-    els.storageNote.classList.remove('sync-warn');
-    if (!store.persistent) {
-      els.storageNote.textContent = '当前浏览器禁用了存储，对话只保留到刷新页面为止。';
-    } else if (!store.localPersist) {
-      els.storageNote.textContent = '公用电脑模式：对话只保存在当前标签页，关闭标签页后自动清除。';
+    if (store.serverDowngraded) {
+      els.storageNote.textContent = '服务端历史接口暂不可用，已自动切换为本机保存。';
+      els.storageNote.classList.add('sync-warn');
     } else {
-      els.storageNote.textContent = '对话已保存在当前电脑浏览器中，刷新或关闭页面后仍可查看。';
+      els.storageNote.classList.remove('sync-warn');
+      if (!store.persistent) {
+        els.storageNote.textContent = '当前浏览器禁用了存储，对话只保留到刷新页面为止。';
+      } else if (!store.localPersist) {
+        els.storageNote.textContent = '公用电脑模式：对话只保存在当前标签页，关闭标签页后自动清除。';
+      } else {
+        els.storageNote.textContent = '对话已保存在当前电脑浏览器中，刷新或关闭页面后仍可查看。';
+      }
     }
   }
 }
@@ -454,11 +472,18 @@ function resumeRemotePolling(convId, turnId) {
       render(store.active && store.active.id === convId);
     },
   });
+  const now = Date.now();
+  const existingTurn = store.get(convId)?.turns.find((x) => x.id === turnId);
+  const rawDiff = now - Number(existingTurn?.startedAt || -1);
+  const displayStartAt = (rawDiff >= 0 && rawDiff <= (client.timeoutMs || 300000))
+    ? Number(existingTurn.startedAt)
+    : now;
   inflight = {
     convId,
     turnId,
     remotePoll: true,
     poller,
+    displayStartAt,
     abortRemote: () => poller.cancel(),
   };
   render(true);
@@ -472,7 +497,7 @@ async function runTurn(convId, turnId, { retry = false } = {}) {
   const isRetry = retry || t.status === 'error';
   const prevError = t.error ? { ...t.error } : null;
   const ctrl = new AbortController();
-  inflight = { convId, turnId, ctrl };
+  inflight = { convId, turnId, ctrl, displayStartAt: Date.now() };
   store.updateTurn(convId, turnId, { status: 'pending', error: null, startedAt: Date.now() }, { retry: isRetry });
   mdCache.delete(turnId);
   render(true);
@@ -672,7 +697,7 @@ function init() {
     const t = conv && conv.turns.find((x) => x.id === inflight.turnId);
     const root = t && els.thread.querySelector(`[data-turn="${t.id}"]`);
     if (!root) return;
-    const secs = Math.max(0, Math.floor((Date.now() - t.startedAt) / 1000));
+    const secs = elapsedSecondsForTurn(t);
     const el = root.querySelector('.elapsed');
     const st = root.querySelector('.waiting-stage');
     if (el) el.textContent = `已等待 ${secs} 秒`;

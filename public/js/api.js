@@ -265,9 +265,12 @@ export function parseAskResponse({ status, headers, text }, clientRequestId, opt
       activeConversationId = activeConversationId || String(json.conversation_id || json.conversationId || '');
       activeTurnId = activeTurnId || String(json.turn_id || json.turnId || '');
     }
+    const isAborted = String(code).toUpperCase() === 'ABORTED' || status === 499;
     throw new AskError({
-      kind: 'http', status, code: String(code),
-      message: errorMessageFor(status, String(serverMsg).slice(0, 500)),
+      kind: isAborted ? 'aborted' : 'http',
+      status: isAborted ? 0 : status,
+      code: String(code),
+      message: isAborted ? (String(serverMsg).slice(0, 500) || '已停止本次请求。') : errorMessageFor(status, String(serverMsg).slice(0, 500)),
       requestId, sessionId, clientRequestId,
       activeConversationId, activeTurnId,
     });

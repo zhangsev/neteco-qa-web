@@ -579,3 +579,180 @@ test('F1 & Should-fix #2/#3：createRemotePoller 免疫服务端时钟偏差、�
     delete globalThis.window;
   }
 });
+
+test('第三轮回归：删除墓碑防复活、removeTurn 无条件同步、404 回滚自动降级保队列、定时退避/online 自动重传与 499 ABORTED 映射', async () => {
+  // Nit #1：另一标签页点停止触发的 499 ABORTED 应解析为 kind='aborted'
+  assert.throws(
+    () => parseAskResponse({
+      status: 499,
+      headers: hdr(),
+      text: JSON.stringify({ error: { code: 'ABORTED', message: '已停止本次请求。' } }),
+    }, 'c-aborted'),
+    (e) => e instanceof AskError && e.kind === 'aborted' && e.code === 'ABORTED',
+  );
+
+  const origFetch = globalThis.fetch;
+  const storesToDispose = [];
+  try {
+    // 1) Should-fix #1 & #4 + Nit #3：并发 DELETE 未送达前执行 refreshFromServer，已删对话/轮次绝不复活；未 _synced 的新对话 removeTurn 也必发 DELETE；超 100 项截断保留删除墓碑
+    const ls1 = memStorage();
+    globalThis.window = { localStorage: ls1, sessionStorage: memStorage() };
+    const deleteUrls = [];
+    let failDeletes = true;
+    const remoteSnapshot = [
+      { id: 'c-A', title: '保留对话A', createdAt: 1, updatedAt: 100, turns: [{ id: 't-a1', question: 'qa', status: 'done', answer: 'aa', sources: [] }] },
+      { id: 'c-B', title: '待删对话B', createdAt: 2, updatedAt: 200, turns: [{ id: 't-b1', question: 'qb', status: 'done', answer: 'ab', sources: [] }] },
+    ];
+    globalThis.fetch = async (url, init = {}) => {
+      const method = init.method || 'GET';
+      if (method === 'GET') {
+        return { ok: true, status: 200, json: async () => ({ ip: '10.0.0.21', active_id: 'c-A', conversations: remoteSnapshot }) };
+      }
+      if (method === 'DELETE') {
+        deleteUrls.push(String(url));
+        if (failDeletes) return { ok: false, status: 502 };
+      }
+      if (method === 'PUT' && failDeletes) return { ok: false, status: 502 };
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    };
+
+    const sTomb = createStore({ mode: 'real', autoRetry: false });
+    storesToDispose.push(sTomb);
+    await sTomb.initRemote();
+    assert.equal(sTomb.conversations.length, 2);
+
+    // 新建一个本地尚未 _synced 的对话 C，模拟首轮提问服务端已落盘但客户端点「修改问题」调用 removeTurn
+    const cNew = sTomb.newConversation();
+    const tNew = sTomb.addTurn(cNew.id, '首轮提问失败', '');
+    // 模拟服务端 /api/ask 已经把 cNew + tNew 写入了远端快照
+    remoteSnapshot.push({ id: cNew.id, title: '首轮提问失败', createdAt: 3, updatedAt: 300, turns: [{ id: tNew.id, question: '首轮提问失败', status: 'error', error: { message: 'err' } }] });
+
+    // 删除对话 B，并在未 _synced 的 cNew 上调用 removeTurn
+    sTomb.remove('c-B');
+    sTomb.removeTurn(cNew.id, tNew.id);
+    await new Promise((r) => setTimeout(r, 15));
+    // Should-fix #4：即使 cNew._synced 为 false，del_turn 也必须入队（排在 502 挂起的 del_conv:c-B 之后）
+    const midQueue = JSON.parse(ls1.getItem(SYNC_QUEUE_KEY) || '[]');
+    assert.ok(midQueue.some((op) => op.key === `del_turn:${cNew.id}:${tNew.id}`));
+
+    // 此时两个 DELETE 因 502 仍在队列里未送达，远端快照依然返回 c-B 与 tNew；执行 refreshFromServer 绝不可让它们复活！
+    await sTomb.refreshFromServer();
+    assert.equal(sTomb.get('c-B'), null, 'deleted conversation must not resurrect before DELETE succeeds');
+    assert.equal(sTomb.get(cNew.id)?.turns.length || 0, 0, 'deleted turn must not resurrect before DELETE succeeds');
+
+    // Nit #3：连续积压超过 105 条普通更新时，队列中的删除墓碑绝不被 slice(-100) 挤掉
+    const cBulk = sTomb.newConversation();
+    for (let i = 0; i < 105; i++) {
+      const tb = sTomb.addTurn(cBulk.id, `q-${i}`, '');
+      sTomb.updateTurn(cBulk.id, tb.id, { status: 'done', answer: 'ok', sources: [] });
+    }
+    const savedQueue = JSON.parse(ls1.getItem(SYNC_QUEUE_KEY) || '[]');
+    assert.ok(savedQueue.length <= 100);
+    assert.ok(savedQueue.some((op) => op.key === 'del_conv:c-B'), 'delete conv tombstone must survive queue trimming');
+    assert.ok(savedQueue.some((op) => op.key === `del_turn:${cNew.id}:${tNew.id}`), 'delete turn tombstone must survive queue trimming');
+
+    // 网络恢复后重传，两个 DELETE 均真正发往服务端
+    await new Promise((r) => setTimeout(r, 10));
+    failDeletes = false;
+    const flushedOk = await sTomb.flushSyncQueue();
+    assert.equal(flushedOk, true);
+    assert.ok(deleteUrls.some((u) => u.includes('id=c-B')));
+    assert.ok(deleteUrls.some((u) => u.includes(`conv=${encodeURIComponent(cNew.id)}`) && u.includes(`turn=${encodeURIComponent(tNew.id)}`)));
+
+    // 2) Should-fix #2：403 视为临时失败重试（不进死信）；404/405（后端回滚）自动降级为本机保存并保留待同步队列
+    const ls2 = memStorage();
+    globalThis.window = { localStorage: ls2, sessionStorage: memStorage() };
+    let writeStatus = 403;
+    globalThis.fetch = async (_url, init = {}) => {
+      const method = init.method || 'GET';
+      if (method === 'GET') {
+        if (writeStatus === 404) return { ok: false, status: 404 };
+        return { ok: true, status: 200, json: async () => ({ ip: '10.0.0.22', active_id: null, conversations: [] }) };
+      }
+      return { ok: writeStatus === 200, status: writeStatus, json: async () => ({ ok: true }) };
+    };
+
+    const sRollback = createStore({ mode: 'real', autoRetry: false });
+    storesToDispose.push(sRollback);
+    await sRollback.initRemote();
+    const cRb = sRollback.newConversation();
+    const tRb = sRollback.addTurn(cRb.id, '回滚期间提问', '');
+    sRollback.updateTurn(cRb.id, tRb.id, { status: 'done', answer: '本机保留答案', sources: [] });
+    await sRollback.flushSyncQueue();
+    // 403 不进死信，留在重试队列
+    assert.equal(sRollback.syncDeadCount, 0);
+    assert.equal(sRollback.syncError, true);
+    assert.equal(sRollback.pendingSyncCount, 1);
+
+    // 模拟后端临时回滚返回 404：自动切换 serverSynced=false, serverDowngraded=true，且队列完好保留在本地
+    writeStatus = 404;
+    await sRollback.flushSyncQueue();
+    assert.equal(sRollback.serverSynced, false);
+    assert.equal(sRollback.serverDowngraded, true);
+    assert.equal(sRollback.syncDeadCount, 0);
+    assert.equal(sRollback.pendingSyncCount, 1);
+
+    // 后端重新上线返回 200 后，重新 initRemote 自动恢复并将暂存队列同步上云
+    writeStatus = 200;
+    await sRollback.initRemote();
+    await sRollback.flushSyncQueue();
+    assert.equal(sRollback.serverSynced, true);
+    assert.equal(sRollback.serverDowngraded, false);
+    assert.equal(sRollback.pendingSyncCount, 0);
+
+    // 3) Should-fix #3：无用户操作时，指数退避定时器与 window online 事件均可自动完成重传
+    const ls3 = memStorage();
+    const listeners = new Map();
+    globalThis.window = {
+      localStorage: ls3,
+      sessionStorage: memStorage(),
+      addEventListener: (ev, fn) => listeners.set(ev, fn),
+      removeEventListener: (ev) => listeners.delete(ev),
+    };
+    let transientFail = true;
+    globalThis.fetch = async (_url, init = {}) => {
+      const method = init.method || 'GET';
+      if (method === 'GET') return { ok: true, status: 200, json: async () => ({ ip: '10.0.0.23', active_id: null, conversations: [] }) };
+      if (transientFail) return { ok: false, status: 503 };
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    };
+
+    const sRetry = createStore({ mode: 'real', retryBaseMs: 25, retryMaxMs: 80 });
+    storesToDispose.push(sRetry);
+    await sRetry.initRemote();
+    const cRt = sRetry.newConversation();
+    const tRt = sRetry.addTurn(cRt.id, '自动重传问题', '');
+    sRetry.updateTurn(cRt.id, tRt.id, { status: 'done', answer: 'a', sources: [] });
+    await sRetry.flushSyncQueue();
+    assert.equal(sRetry.syncError, true);
+    assert.equal(sRetry.pendingSyncCount, 1);
+
+    // 网络恢复后不做任何人工操作，等待退避定时器自动重传清空队列
+    transientFail = false;
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(sRetry.pendingSyncCount, 0);
+    assert.equal(sRetry.syncError, false);
+
+    // 再测试 online 事件立即唤醒重传（设极长 retryBaseMs 排除定时器干扰）
+    const sOnline = createStore({ mode: 'real', retryBaseMs: 60000, retryMaxMs: 60000 });
+    storesToDispose.push(sOnline);
+    await sOnline.initRemote();
+    transientFail = true;
+    const cOn = sOnline.newConversation();
+    const tOn = sOnline.addTurn(cOn.id, '断网恢复提问', '');
+    sOnline.updateTurn(cOn.id, tOn.id, { status: 'done', answer: 'b', sources: [] });
+    await sOnline.flushSyncQueue();
+    assert.equal(sOnline.pendingSyncCount, 1);
+
+    transientFail = false;
+    assert.ok(listeners.has('online'));
+    listeners.get('online')();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(sOnline.pendingSyncCount, 0);
+    assert.equal(sOnline.syncError, false);
+  } finally {
+    for (const st of storesToDispose) st.dispose();
+    globalThis.fetch = origFetch;
+    delete globalThis.window;
+  }
+});
