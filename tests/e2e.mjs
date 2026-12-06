@@ -43,7 +43,7 @@ try {
   page.on('dialog', async (d) => { dialogFired = true; await d.dismiss(); });
   await page.goto('http://127.0.0.1:5199/');
   check('默认风格为 apple', (await page.getAttribute('html', 'data-theme')) === 'apple' && (await page.getAttribute('[data-theme-value="apple"]', 'aria-pressed')) === 'true');
-  check('切换器只有「默认 / 经典」', (await page.locator('[data-theme-value]').allTextContents()).join('/') === '默认/经典');
+  check('切换器包含「默认 / 经典 / 深色」', (await page.locator('[data-theme-value]').allTextContents()).join('/') === '默认/经典/深色');
   await page.screenshot({ path: path.join(shots, '00-default-welcome.png') });
   await page.click('[data-theme-value="modern"]');
   await page.screenshot({ path: path.join(shots, '00b-classic-welcome.png') });
@@ -55,7 +55,7 @@ try {
   await ask(page, '告警没有上报到北向接口，怎么排查？');
   await page.waitForSelector('.msg-bot.pending');
   const ro = await page.$eval('#question', (e) => ({ ro: e.readOnly, v: e.value }));
-  check('等待时保留问题且输入框锁定', ro.ro && ro.v.includes('北向接口'), JSON.stringify(ro));
+  check('等待时输入框立即清空并锁定', ro.ro && ro.v === '', JSON.stringify(ro));
   check('等待时发送按钮禁用', await page.isDisabled('#sendBtn'));
   await page.press('#question', 'Enter'); await page.press('#question', 'Enter');
   check('重复回车不重复提交', (await page.locator('.msg-user').count()) === 1);
@@ -91,7 +91,7 @@ try {
   await md.locator('.copy-code').first().click();
   const clip1 = await page.evaluate(() => navigator.clipboard.readText());
   check('复制代码', clip1.includes('queue.offer(event, 200'), clip1.slice(0, 40));
-  await lastBot(page).locator('.answer-foot .mini-btn').click();
+  await lastBot(page).locator('.answer-foot .copy-ans-btn').click();
   const clip2 = await page.evaluate(() => navigator.clipboard.readText());
   check('复制答案（含来源）', clip2.includes('| 检查项 |') && clip2.includes('参考来源：'));
 

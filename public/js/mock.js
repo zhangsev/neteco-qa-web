@@ -2,9 +2,9 @@
 // 在问题中加入下列指令可触发测试场景：
 //   #500 服务端错误（带 request_id）   #502 网关错误（非 JSON，无 request_id）
 //   #flaky 第一次失败、重试成功        #slow 延迟 8 秒（可测试停止按钮）
-//   #nosource 无引用   #nofield 不返回 sources 字段   #xss 不安全内容过滤演示   #bad 缺少 answer
+//   #nosource 无引用   #nofield 不返回 sources 字段   #xss 不安全内容过滤演示   #bad 缺少 answer   #iserror HTTP 200 但 is_error=true
 
-export const MOCK_COMMANDS = ['#500', '#502', '#flaky', '#slow', '#nosource', '#nofield', '#xss', '#bad'];
+export const MOCK_COMMANDS = ['#500', '#502', '#flaky', '#slow', '#nosource', '#nofield', '#xss', '#bad', '#iserror'];
 
 const flakySeen = new Set();
 let seq = 0;
@@ -75,29 +75,35 @@ export function mockRespond(body) {
   const q = body && typeof body.question === 'string' ? body.question : '';
   const delay = 700 + Math.floor(Math.random() * 700);
   const id = rid();
+  const sid = `sess-${id.slice(-8)}`;
   if (!q.trim()) return json(400, { request_id: id, error: { code: 'INVALID_QUESTION', message: '问题不能为空。' } }, 100);
-  if (q.includes('#500')) return json(500, { request_id: id, error: { code: 'AGENT_FAILED', message: 'CodeAgentCLI 执行失败（模拟）。' } }, delay);
+  if (q.includes('#500')) return json(500, { request_id: id, session_id: sid, error: { code: 'AGENT_FAILED', message: 'CodeAgentCLI 执行失败（模拟）。' } }, delay);
   if (q.includes('#502')) return { status: 502, headers: { 'Content-Type': 'text/html' }, body: '<html><body><h1>502 Bad Gateway</h1></body></html>', delayMs: delay };
   if (q.includes('#bad')) return json(200, { request_id: id, result: 'no answer field' }, delay);
+  if (q.includes('#iserror')) return json(200, { request_id: id, session_id: sid, duration_ms: delay, is_error: true, answer: 'CodeAgentCLI 会话执行异常（模拟 is_error=true）。', sources: [] }, delay);
   if (q.includes('#flaky')) {
     const key = q.trim();
     if (!flakySeen.has(key)) {
       flakySeen.add(key);
-      return json(503, { request_id: id, error: { code: 'BUSY', message: '问答服务繁忙（模拟首次失败），请重试。' } }, delay);
+      return json(503, { request_id: id, session_id: sid, error: { code: 'BUSY', message: '问答服务繁忙（模拟首次失败），请重试。' } }, delay);
     }
     flakySeen.delete(key);
   }
   if (q.includes('#xss')) {
     return json(200, {
       request_id: id,
+      session_id: sid,
+      duration_ms: delay,
+      is_error: false,
       answer: '**不安全内容过滤演示**\n\n<script>alert("x")</script><img src=x onerror="alert(1)">\n\n<b>原始 HTML 应原样显示为文本</b>\n\n[恶意链接](javascript:alert(1)) · [data 链接](data:text/html,hi) · [正常链接](https://wiki.example.internal/ok)\n\n![远程图片](https://example.com/a.png)',
       sources: [{ title: '恶意来源', url: 'javascript:alert(document.cookie)' }],
     }, delay);
   }
   const answer = richAnswer(q);
-  if (q.includes('#nofield')) return json(200, { request_id: id, answer }, delay);
-  if (q.includes('#nosource')) return json(200, { request_id: id, answer, sources: [] }, delay);
-  return json(200, { request_id: id, answer, sources: richSources() }, q.includes('#slow') ? 8000 : delay);
+  const dur = q.includes('#slow') ? 8000 : delay;
+  if (q.includes('#nofield')) return json(200, { request_id: id, session_id: sid, duration_ms: dur, is_error: false, answer }, delay);
+  if (q.includes('#nosource')) return json(200, { request_id: id, session_id: sid, duration_ms: dur, is_error: false, answer, sources: [] }, delay);
+  return json(200, { request_id: id, session_id: sid, duration_ms: dur, is_error: false, answer, sources: richSources() }, dur);
 }
 
 // 浏览器内传输层：返回与 fetch 解析后相同的结构 { status, headers, text }

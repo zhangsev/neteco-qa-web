@@ -213,16 +213,16 @@ html[data-theme="modern"] .code-block pre code.hljs { background: transparent; p
 html[data-theme="modern"] .sources { margin-top: 18px; padding-top: 14px; border-top: 1px dashed #dde2ee; }
 html[data-theme="modern"] .sources-title { display: flex; align-items: center; gap: 8px; font-size: 12.5px; letter-spacing: .04em; color: #475569; margin-bottom: 10px; }
 html[data-theme="modern"] .sources-title::before { content: ""; width: 4px; height: 14px; border-radius: 2px; background: var(--grad); }
-html[data-theme="modern"] .source-list { list-style: none; padding: 0; counter-reset: src; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; }
+html[data-theme="modern"] .source-list { list-style: none; padding: 0; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; }
 html[data-theme="modern"] .source {
-  counter-increment: src; position: relative; min-width: 0;
-  background: #fbfcff; border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px 10px 42px; transition: border-color .15s, box-shadow .15s, background .15s;
+  position: relative; min-width: 0;
+  background: #fbfcff; border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; transition: border-color .15s, box-shadow .15s, background .15s;
 }
 html[data-theme="modern"] .source:hover { border-color: #c7cdfd; background: #fff; box-shadow: var(--shadow-sm); }
-html[data-theme="modern"] .source::before {
-  content: counter(src); position: absolute; left: 12px; top: 11px; width: 20px; height: 20px; border-radius: 6px;
-  display: grid; place-items: center; font-size: 11px; font-weight: 700; color: var(--accent); background: var(--accent-soft);
-}
+html[data-theme="modern"] .src-num { background: var(--accent-soft); color: var(--accent); border-radius: 6px; min-width: 20px; height: 20px; font-weight: 700; }
+html[data-theme="modern"] .msg-user .scope-tag { background: rgba(255, 255, 255, .2); color: #fff; }
+html[data-theme="modern"] .scope-chip { background: #f8fafc; border-color: var(--line); }
+html[data-theme="modern"] .scope-chip.active { background: var(--accent-soft); border-color: #a5b4fc; color: var(--accent); }
 html[data-theme="modern"] .source-head { font-size: 14px; font-weight: 500; }
 html[data-theme="modern"] .source-head a { text-decoration: none; }
 html[data-theme="modern"] .source-head a:hover { text-decoration: underline; }

@@ -52,9 +52,9 @@ export function createStore() {
       save();
     },
     clearAll() { state = { conversations: [], activeId: null }; save(); },
-    addTurn(convId, question, context) {
+    addTurn(convId, question, context, scope = null) {
       const c = api.get(convId);
-      const t = { id: uid('t'), question, context, status: 'pending', startedAt: Date.now() };
+      const t = { id: uid('t'), question, context, scope: scope || null, status: 'pending', startedAt: Date.now() };
       c.turns.push(t);
       if (c.turns.length === 1) c.title = question.split('\n')[0].slice(0, 40);
       c.updatedAt = Date.now();

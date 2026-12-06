@@ -16,13 +16,14 @@ export function isSafeUrl(u) {
 }
 
 export class AskError extends Error {
-  constructor({ kind, message, status = 0, requestId = '', clientRequestId = '', code = '' }) {
+  constructor({ kind, message, status = 0, requestId = '', sessionId = '', clientRequestId = '', code = '' }) {
     super(message);
     this.name = 'AskError';
     this.kind = kind; // network | timeout | aborted | http | bad_response | invalid_input
     this.status = status;
     this.code = code;
     this.requestId = requestId;
+    this.sessionId = sessionId;
     this.clientRequestId = clientRequestId;
   }
 }
@@ -40,9 +41,6 @@ export function newClientRequestId() {
 }
 
 // ---------- 来源归一化 ----------
-// 建议格式（待 Linux Agent 确认）：
-// { title, type: 'code'|'doc'|'kb'|'web', repo, branch, path, line_start, line_end, url, snippet }
-// 适配层同时兼容常见别名与字符串形式，避免后端字段微调就要改页面。
 
 const pick = (o, keys) => {
   for (const k of keys) {
@@ -80,7 +78,34 @@ function parseLocationString(s) {
   return out;
 }
 
-export function normalizeSource(item, index = 0) {
+export function isCodeSource(s) {
+  if (!s) return false;
+  const k = String(s.kind || '').toLowerCase();
+  if (k === 'code' || k === 'source') return true;
+  if (k === 'kb' || k === 'wiki' || k === 'doc' || k === 'docs' || k === 'web' || k === 'issue') return false;
+  if (s.repo && s.path && !/\.md$/i.test(s.path)) return true;
+  return /\.(java|py|sql|xml|ya?ml|json|js|ts|go|rs|c|cpp|h|sh|properties|conf|gradle)$/i.test(s.path || '');
+}
+
+function buildGitUrl(template, s) {
+  if (!template || typeof template !== 'string' || !s.repo || !s.path) return '';
+  const cleanPath = String(s.path).replace(/^\/+/, '');
+  const branch = s.branch || 'master';
+  let u = template
+    .replaceAll('{repo}', encodeURIComponent(s.repo))
+    .replaceAll('{branch}', encodeURIComponent(branch))
+    .replaceAll('{path}', cleanPath.split('/').map(encodeURIComponent).join('/'));
+  if (u.includes('{start}') || u.includes('{end}')) {
+    if (s.lineStart) {
+      u = u.replaceAll('{start}', String(s.lineStart)).replaceAll('{end}', String(s.lineEnd || s.lineStart));
+    } else {
+      u = u.replace(/#L?\{start\}(?:-L?\{end\})?/gi, '').replaceAll('{start}', '').replaceAll('{end}', '');
+    }
+  }
+  return isSafeUrl(u) ? u : '';
+}
+
+export function normalizeSource(item, index = 0, options = {}) {
   let src = {};
   if (typeof item === 'string') {
     const s = item.trim();
@@ -93,7 +118,7 @@ export function normalizeSource(item, index = 0) {
       kind: pick(item, ['type', 'kind', 'source_type', 'category']),
       repo: pick(item, ['repo', 'repository', 'repo_name', 'project', 'kb', 'knowledge_base']),
       branch: pick(item, ['branch', 'ref', 'commit', 'revision']),
-      path: pick(item, ['path', 'file', 'file_path', 'filepath', 'filename', 'location.path']),
+      path: pick(item, ['path', 'file', 'file_path', 'filepath', 'filename', 'location.path', 'page']),
       lineStart: toLine(pick(item, ['line_start', 'start_line', 'startLine', 'lineStart', 'line', 'location.line_start'])) ?? range.start,
       lineEnd: toLine(pick(item, ['line_end', 'end_line', 'endLine', 'lineEnd', 'location.line_end'])) ?? range.end,
       url: pick(item, ['url', 'link', 'href', 'uri']),
@@ -102,6 +127,7 @@ export function normalizeSource(item, index = 0) {
   }
   const out = {
     id: `s${index + 1}`,
+    index: index + 1,
     title: src.title != null ? String(src.title) : '',
     kind: src.kind != null ? String(src.kind) : '',
     repo: src.repo != null ? String(src.repo) : '',
@@ -116,22 +142,56 @@ export function normalizeSource(item, index = 0) {
   if (src.url != null && String(src.url).trim()) {
     if (isSafeUrl(String(src.url))) out.url = String(src.url).trim();
     else out.urlRejected = true;
+  } else if (options.gitUrlTemplate && isCodeSource(out)) {
+    out.url = buildGitUrl(options.gitUrlTemplate, out);
   }
   if (!out.title) out.title = out.path ? out.path.split(/[\\/]/).pop() : (out.url || '未命名来源');
   out.incomplete = !out.path && !out.url;
   return out;
 }
 
-export function normalizeSources(raw) {
+export function normalizeSources(raw, options = {}) {
   if (raw === undefined || raw === null) return null; // 后端未返回 sources 字段
   const arr = Array.isArray(raw) ? raw : (typeof raw === 'object' ? Object.values(raw) : [raw]);
-  return arr.filter((x) => x !== null && x !== undefined && x !== '').map(normalizeSource);
+  return arr.filter((x) => x !== null && x !== undefined && x !== '').map((x, i) => normalizeSource(x, i, options));
 }
 
 export function formatLocation(s) {
   if (!s.path) return '';
   if (!s.lineStart) return s.path;
   return s.lineEnd && s.lineEnd !== s.lineStart ? `${s.path}:${s.lineStart}-${s.lineEnd}` : `${s.path}:${s.lineStart}`;
+}
+
+export function composeQuestion(q, ctx = '', scopeHint = '') {
+  const head = scopeHint ? `[检索范围提示：${scopeHint}]\n${q}` : q;
+  return ctx ? `${head}\n\n---\n补充信息：\n${ctx}` : head;
+}
+
+export function buildCarryContext(turn) {
+  if (!turn) return '';
+  const lines = [`上一轮问题：${turn.question}`];
+  const validSources = Array.isArray(turn.sources)
+    ? turn.sources.filter((s) => s && !s.incomplete && (s.repo || s.path || s.url)).slice(0, 6)
+    : [];
+  if (validSources.length) {
+    const srcLines = validSources.map((s) => {
+      const loc = formatLocation(s);
+      const repoLoc = s.repo && loc ? `${s.repo}:${loc}` : (s.repo || loc || s.url);
+      const tag = isCodeSource(s) ? 'code' : (s.kind || 'kb');
+      return `- [${tag}] ${repoLoc}`;
+    });
+    lines.push('上一轮定位出处（可优先在这些仓库/文件中继续检索）：\n' + srcLines.join('\n'));
+  }
+  const plain = String(turn.answer || '')
+    .replace(/```[\s\S]*?```/g, '[代码略]')
+    .replace(/[#>*`|]/g, '')
+    .replace(/\n{2,}/g, '\n')
+    .trim();
+  if (plain) {
+    const brief = plain.length > 550 ? plain.slice(0, 550) + '…' : plain;
+    lines.push(`上一轮回答要点：${brief}`);
+  }
+  return lines.join('\n');
 }
 
 // ---------- 请求与解析 ----------
@@ -162,11 +222,16 @@ function errorMessageFor(status, serverMsg) {
   return `问答服务返回错误（HTTP ${status}）。`;
 }
 
-export function parseAskResponse({ status, headers, text }, clientRequestId) {
+export function parseAskResponse({ status, headers, text }, clientRequestId, options = {}) {
   const headerId = headers && typeof headers.get === 'function' ? (headers.get('X-Request-ID') || '') : '';
   let json = null;
   try { json = text ? JSON.parse(text) : null; } catch { json = null; }
   const requestId = String((json && (json.request_id || json.requestId)) || headerId || '');
+  const sessionId = String((json && (json.session_id || json.sessionId)) || '');
+  const rawDur = json && (json.duration_ms ?? json.durationMs);
+  const durationMs = rawDur !== undefined && rawDur !== null && Number.isFinite(Number(rawDur)) && Number(rawDur) >= 0
+    ? Number(rawDur)
+    : undefined;
 
   if (status < 200 || status >= 300) {
     let serverMsg = '';
@@ -178,16 +243,35 @@ export function parseAskResponse({ status, headers, text }, clientRequestId) {
       serverMsg = serverMsg || json.message || (typeof json.detail === 'string' ? json.detail : '');
       code = code || json.code || '';
     }
-    throw new AskError({ kind: 'http', status, code: String(code), message: errorMessageFor(status, String(serverMsg).slice(0, 500)), requestId, clientRequestId });
+    throw new AskError({
+      kind: 'http', status, code: String(code),
+      message: errorMessageFor(status, String(serverMsg).slice(0, 500)),
+      requestId, sessionId, clientRequestId,
+    });
+  }
+  if (json && json.is_error === true) {
+    const e = json.error;
+    const errCode = (e && typeof e === 'object' ? e.code : '') || json.code || 'AGENT_ERROR';
+    const errMsg = (e && typeof e === 'object' ? e.message : (typeof e === 'string' ? e : ''))
+      || (typeof json.answer === 'string' && json.answer.trim())
+      || json.message
+      || '问答服务执行异常，请重试。';
+    throw new AskError({
+      kind: 'http', status: status || 200, code: String(errCode),
+      message: String(errMsg).slice(0, 500),
+      requestId, sessionId, clientRequestId,
+    });
   }
   if (!json || typeof json !== 'object' || typeof json.answer !== 'string') {
-    throw new AskError({ kind: 'bad_response', status, message: '问答服务返回的数据格式不正确（缺少 answer）。', requestId, clientRequestId });
+    throw new AskError({ kind: 'bad_response', status, message: '问答服务返回的数据格式不正确（缺少 answer）。', requestId, sessionId, clientRequestId });
   }
   return {
     requestId,
+    sessionId,
+    durationMs,
     clientRequestId,
     answer: json.answer,
-    sources: normalizeSources(json.sources),
+    sources: normalizeSources(json.sources, options),
   };
 }
 
@@ -196,6 +280,7 @@ export function createAskClient(config = {}) {
   const apiUrl = config.apiUrl || '/api/ask';
   const timeoutMs = Number(config.timeoutMs) > 0 ? Number(config.timeoutMs) : 300000;
   const maxChars = Number(config.maxQuestionChars) > 0 ? Number(config.maxQuestionChars) : 8000;
+  const gitUrlTemplate = typeof config.gitUrlTemplate === 'string' ? config.gitUrlTemplate.trim() : '';
   const transport = mode === 'real' ? realTransport(apiUrl) : mockTransport;
 
   async function ask(question, { signal } = {}) {
@@ -218,12 +303,12 @@ export function createAskClient(config = {}) {
         if (ctrl.signal.aborted) throw new AskError({ kind: 'aborted', message: '已停止本次请求。', clientRequestId });
         throw new AskError({ kind: 'network', message: '无法连接问答服务，请检查网络或稍后重试。', clientRequestId });
       }
-      return parseAskResponse(raw, clientRequestId);
+      return parseAskResponse(raw, clientRequestId, { gitUrlTemplate });
     } finally {
       clearTimeout(timer);
       if (signal) signal.removeEventListener('abort', onAbort);
     }
   }
 
-  return { mode, apiUrl, timeoutMs, maxChars, ask };
+  return { mode, apiUrl, timeoutMs, maxChars, gitUrlTemplate, ask };
 }

@@ -50,6 +50,7 @@
         <div class="theme-switch" role="group" aria-label="界面风格">
           <button type="button" data-theme-value="apple" aria-pressed="false">默认</button>
           <button type="button" data-theme-value="modern" aria-pressed="false">经典</button>
+          <button type="button" data-theme-value="neo" aria-pressed="false">深色</button>
         </div>
         <button type="button" class="icon-btn new-mini" id="newChatMini" aria-label="新建对话"><span aria-hidden="true">＋</span></button>
       </header>
@@ -59,6 +60,7 @@
 
       <footer class="composer">
         <form class="composer-box" id="askForm" autocomplete="off">
+          <div class="scope-bar" id="scopeBar" hidden aria-label="检索范围筛选"></div>
           <label class="sr-only" for="question">问题</label>
           <textarea id="question" rows="1" placeholder="输入关于 SPMS 的技术问题，Enter 发送，Shift+Enter 换行"></textarea>
           <details class="ctx" id="ctxBox">

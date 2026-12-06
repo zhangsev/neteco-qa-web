@@ -297,14 +297,21 @@ html[data-theme="neo"] .sources { border-top: 1px dashed var(--line); margin-top
 html[data-theme="neo"] .sources-title { font-family: var(--mono); font-size: 11px; letter-spacing: .16em; color: var(--lime); text-transform: uppercase; margin-bottom: 12px; }
 html[data-theme="neo"] .sources-title::before { content: "EVIDENCE // "; color: var(--muted); }
 html[data-theme="neo"] .sources-none { font-family: var(--mono); font-size: 12px; color: var(--warn); border: 1px dashed rgba(255, 176, 32, .4); border-radius: 8px; padding: 8px 12px; }
-html[data-theme="neo"] .source-list { list-style: none; padding: 0; counter-reset: src; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 8px; }
+html[data-theme="neo"] .source-list { list-style: none; padding: 0; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 8px; }
 html[data-theme="neo"] .source {
-  counter-increment: src; position: relative; min-width: 0; padding: 10px 12px 10px 14px; border-radius: 8px;
+  position: relative; min-width: 0; padding: 10px 12px 10px 14px; border-radius: 8px;
   background: rgba(255, 255, 255, .025); border: 1px solid var(--line); transition: border-color .15s, background .15s, transform .15s;
 }
-html[data-theme="neo"] .source::before { content: "[" counter(src, decimal-leading-zero) "]"; display: block; font-family: var(--mono); font-size: 10.5px; color: var(--dim); margin-bottom: 2px; }
+html[data-theme="neo"] .src-num { background: transparent; border: 1px solid var(--line-2); color: var(--lime); font-family: var(--mono); border-radius: 4px; font-size: 10.5px; }
 html[data-theme="neo"] .source:hover { border-color: rgba(212, 255, 63, .45); background: rgba(212, 255, 63, .03); transform: translateX(2px); }
-html[data-theme="neo"] .source:hover::before { color: var(--lime); }
+html[data-theme="neo"] .source-group-title { font-family: var(--mono); color: var(--dim); font-size: 10.5px; letter-spacing: .08em; }
+html[data-theme="neo"] .kind-kb { border-color: rgba(212, 255, 63, .4); color: var(--lime); background: transparent; }
+html[data-theme="neo"] .scope-bar { border-bottom: 1px dashed var(--line); }
+html[data-theme="neo"] .scope-label { font-family: var(--mono); color: var(--dim); font-size: 11px; }
+html[data-theme="neo"] .scope-chip { background: transparent; border-color: var(--line-2); color: var(--muted); font-family: var(--mono); border-radius: 4px; font-size: 11px; }
+html[data-theme="neo"] .scope-chip:hover:not(:disabled) { border-color: var(--cyan); color: var(--text); }
+html[data-theme="neo"] .scope-chip.active { background: rgba(212, 255, 63, .12); border-color: var(--lime); color: var(--lime); }
+html[data-theme="neo"] .scope-tag { background: rgba(212, 255, 63, .1); border: 1px solid rgba(212, 255, 63, .35); color: var(--lime); font-family: var(--mono); border-radius: 4px; font-size: 11px; }
 html[data-theme="neo"] .source-head { font-size: 13.5px; color: var(--text); font-weight: 500; }
 html[data-theme="neo"] .source-head a { color: #fff; text-decoration: none; border-bottom: 1px dashed rgba(255, 255, 255, .3); }
 html[data-theme="neo"] .source-head a:hover { color: var(--lime); border-color: var(--lime); }

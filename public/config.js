@@ -9,6 +9,17 @@ window.NETECO_QA_CONFIG = {
   // CodeAgentCLI 检索知识库与源码可能较慢，前端超时略大于服务端超时
   timeoutMs: 300000,
   maxQuestionChars: 8000,
-  // 默认界面风格：'apple' 默认（Apple + 浅色玻璃）| 'modern' 经典 | 'neo' 前卫（隐藏样式，不在切换器中，也可用网址 ?theme=neo 打开）。用户在页面上切换后，选择保存在本机浏览器（只存风格，不存问答）
+  // 默认界面风格：'apple' 默认（Apple + 浅色玻璃）| 'modern' 经典 | 'neo' 深色控制台
   theme: 'apple',
+  // 可选：源码仓跳转地址模板（后端未返回 url 时，用 repo/branch/path/start/end 自动拼接内网 Git 地址）
+  // 示例：'http://git.example.internal/{repo}/-/blob/{branch}/{path}#L{start}-L{end}'
+  gitUrlTemplate: '',
+  // 可选：输入框快捷模块 / 仓库范围筛选（部署后可在 dist/config.js 按 kbw.yaml 填写真实模块或仓库名）
+  scopes: [
+    { label: '动态建模', hint: '动态建模' },
+    { label: '光伏子阵', hint: '子阵概览' },
+    { label: '告警管理', hint: '告警' },
+    { label: '采集调度', hint: '采集' },
+    { label: '北向接口', hint: '北向' },
+  ],
 };

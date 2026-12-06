@@ -64,3 +64,21 @@ export function renderMarkdown(md) {
   const html = marked.parse(String(md || ''));
   return DOMPurify.sanitize(html, PURIFY_CFG);
 }
+
+const EXT_LANG = {
+  java: 'java', sql: 'sql', xml: 'xml', yaml: 'yaml', yml: 'yaml', json: 'json',
+  py: 'python', js: 'javascript', mjs: 'javascript', ts: 'typescript', sh: 'bash',
+  properties: 'ini', conf: 'ini', md: 'markdown', html: 'xml', css: 'css',
+};
+
+export function highlightSnippet(codeText, filePath = '') {
+  const raw = String(codeText || '');
+  const ext = (String(filePath || '').split('.').pop() || '').toLowerCase();
+  const lang = EXT_LANG[ext] || '';
+  if (lang && hljs.getLanguage(lang)) {
+    try {
+      return DOMPurify.sanitize(hljs.highlight(raw, { language: lang, ignoreIllegals: true }).value, PURIFY_CFG);
+    } catch { /* 回退纯文本 */ }
+  }
+  return escapeHtml(raw);
+}
