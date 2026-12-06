@@ -8,25 +8,26 @@
 | --- | --- |
 | 地址 | 与页面同源的 `POST /api/ask`，由 nginx 反向代理到问答服务，浏览器不跨域，**不需要 CORS** |
 | 请求头 | `Content-Type: application/json`；`Accept: application/json`；`X-Client-Request-ID: web-<32位hex>`（前端每次请求生成一个，重试时重新生成） |
-| 请求体 | 默认 `{"question": "..."}`；当服务端开启了 `/api/history` 按 IP 历史同步时，额外附带可选字段 `conversation_id`、`turn_id`、`raw_question`、`context`、`scope` |
+| 请求体 | 默认 `{"question": "..."}`；当服务端开启了 `/api/history` 按 IP 历史同步时，额外附带可选字段 `conversation_id`、`turn_id`、`raw_question`、`context`、`scope`、`retry` |
 | 长度 | 前端限制 `question` ≤ 8000 字符（`config.js` 的 `maxQuestionChars`），后端建议 400/413 兜底 |
-| 并发 | 同一标签页同一时间只发一个请求；等待中禁止重复提交。全局并发上限由后端控制，超限请返回 429 |
-| 超时 | 前端 300 秒后主动中止。建议 CodeAgentCLI 执行超时 ≤ 300 秒，nginx `proxy_read_timeout` 330 秒 |
-| 停止与刷新 | 开启 `/api/history` 时，`nginx` 设 `proxy_ignore_client_abort on`，用户按 F5 刷新页面不断开后台 CLI，刷新后前端轮询 `/api/history` 恢复等待；用户点「停止」按钮时显式请求 `POST /api/history/cancel` 终止对应 CLI 进程 |
+| 并发 | 同一标签页同一时间只发一个请求；服务端按客户端固定 IP 限制**同一 IP 最多 1 个在途任务**（超出返回 `429 BUSY_SAME_IP`，前端自动切回该在途任务恢复轮询），全局并发超限返回 `429 BUSY` |
+| 超时 | 前端请求 300 秒超时，远程轮询恢复最大等待 `timeoutMs + 30s`（330 秒）。建议 CodeAgentCLI 执行超时 ≤ 300 秒，nginx `proxy_read_timeout` 330 秒 |
+| 停止与刷新 | 开启 `/api/history` 时，`nginx` 设 `proxy_ignore_client_abort on`，用户按 F5 刷新页面不断开后台 CLI，刷新后前端轮询 `/api/history` 恢复等待；用户点「停止」按钮时显式请求 `POST /api/history/cancel` 终止对应 CLI 进程组 |
 
-### 补充信息怎么传
+### 补充信息与范围提示怎么传
 
-用户在「补充信息 / 链接」中填写的内容，前端会拼进 `question`，格式固定为：
+用户选中「范围胶囊」或在「补充信息 / 链接」中填写内容时，前端统一拼进 `question` 尾部的 `补充信息：` 段（绝不污染首行主问题，避免干扰 `kb-workbench` 分词），格式固定为：
 
 ```text
 <用户问题>
 
 ---
 补充信息：
+模块：<范围提示，未选范围时省略本行>
 <用户补充的文本，可能包含链接，每行一个>
 ```
 
-首版不另加字段。若以后需要让后端区分问题和补充信息，可约定新增可选字段 `context`，前端改动很小。
+既未选范围也未填补充信息时，`question` 就是纯 `<用户问题>`。
 
 ### 多轮对话
 
@@ -101,7 +102,8 @@
 | --- | --- | --- | --- |
 | 400 | `INVALID_QUESTION` | 空问题、JSON 格式错误 | 请求内容无效，请检查问题后重试 |
 | 413 | `QUESTION_TOO_LONG` | 超长 | 问题内容过长，请精简后重试 |
-| 429 | `BUSY` | 并发已满 | 当前提问较多，服务繁忙，请稍后重试 |
+| 429 | `BUSY` | 全局并发已满 | 当前提问较多，服务繁忙，请稍后重试 |
+| 429 | `BUSY_SAME_IP` | 同一客户端 IP 已有问题正在处理中 | 你有一个问题仍在处理中，请等待完成或先停止（前端收到后会自动刷新 `/api/history` 并切回该任务恢复等待） |
 | 500 | `AGENT_FAILED` | CodeAgentCLI 非 0 退出、输出无法解析 | 问答服务返回错误（HTTP 500） |
 | 503 | `UNAVAILABLE` | 服务维护、依赖（kb-workbench）不可用 | 问答服务暂不可用，请稍后重试 |
 | 504 | `AGENT_TIMEOUT` | CLI 执行超时 | 问答服务处理超时，可以精简问题后重试 |
@@ -127,18 +129,40 @@ curl -sS -i -X POST http://<QA_HOST_IP>/api/ask -H 'Content-Type: application/js
 # 期望：400 + JSON 错误体 + request_id
 ```
 
-## 6. 按客户端固定 IP 保存对话历史（可选增强：`/api/history`）
+## 6. 按客户端固定 IP 保存对话历史（可选增强：`/api/history` 增量协议）
 
-内网每台办公 PC 拥有固定 IP，`nginx` 通过 `X-Real-IP: $remote_addr` 将客户端真实 IP 传给 `ask_server.py`。前端启动时自动探测 `GET /api/history`：
-- 若返回 `404`（后端尚未升级）：前端自动回退到本机 `localStorage` 持久保存，且 `POST /api/ask` 仍只发 `{"question": "..."}`，100% 向下兼容。
-- 若返回 `200`：自动启用服务端按 IP 持久化与「刷新不断任务」。
+内网每台办公 PC 拥有固定 IP，`nginx` 通过 `X-Real-IP: $remote_addr` 将客户端真实 IP 传给本机 `ask_server.py`（并清空 `X-Forwarded-For: ""`）。完整后端实现规范见 `docs/ask-server-history.md`。
 
-| 接口 | 说明 |
-| --- | --- |
-| `GET /api/history` | 按 `X-Real-IP` 返回 `{"ip": "10.x.x.x", "active_id": "...", "conversations": [...]}` |
-| `PUT /api/history` | 前端同步会话列表 `{"active_id": "...", "conversations": [...]}`（若服务端某 turn 已完成而前端快照仍为 `pending`，以服务端状态为准） |
-| `DELETE /api/history?id=<conv_id>` | 删除该 IP 下指定对话；不传 `id` 时清空该 IP 下全部对话 |
-| `POST /api/history/cancel` | 请求体 `{"turn_id": "..."}`，终止该 IP 下正在执行的对应 CLI 子进程并标记该轮为 `aborted` |
+前端启动时以 3 秒超时探测 `GET /api/history`（探测期间锁定发送按钮防止竞态）：
+- 若返回 `404` 或超时（后端尚未升级）：前端自动回退到本机 `localStorage`（公用电脑配置 `localPersist: false` 时为 `sessionStorage`），且 `POST /api/ask` 仍只发 `{"question": "..."}`，100% 向下兼容。
+- 若返回 `200`：自动启用服务端按 IP 增量持久化、「多标签页无损合并」与「F5 刷新不断任务」。
+
+### 6.1 可信客户端 IP 判定（防伪造强约束）
+
+- 后端**仅当直接连接的 TCP 对端地址为本机回环（`127.0.0.1` 或 `::1`）时**，才读取请求头 `X-Real-IP`；直连非回环地址时一律取 `socket` 对端 IP。
+- **严禁读取 `X-Forwarded-For`**，防止客户端伪造请求头读取或篡改他人固定 IP 的历史记录。
+
+### 6.2 增量接口定义（禁止整包覆盖）
+
+| 接口 | 请求体 / 参数 | 说明 |
+| --- | --- | --- |
+| `GET /api/history` | 无 | 返回 `{"ip": "10.x.x.x", "active_id": "...", "conversations": [...]}` |
+| `PUT /api/history/turn` | `{"conversation": {id, title, createdAt, updatedAt}, "turn": {...}, "active_id": "...", "retry": false}` | 按 `conversation.id` + `turn.id` 增量新增或更新单轮问答；多标签页各自独立提交，互不覆盖 |
+| `PUT /api/history/active` | `{"active_id": "..."}` | 更新该 IP 当前选中的会话 ID |
+| `DELETE /api/history/turn?conv=<cid>&turn=<tid>` | Query 参数 | 删除指定会话中的单个轮次（如「修改问题」重填时） |
+| `DELETE /api/history?id=<cid>` | 可选 `id` | 传 `id` 删除单条对话；不传 `id` 清空该 IP 下全部历史对话 |
+| `POST /api/history/cancel` | `{"turn_id": "..."}` | 向该 IP 正在运行的对应 CLI 进程组发送信号终止任务，并将该轮标记为 `error`（`kind: "aborted"`） |
+
+### 6.3 轮次状态单调优先级（防旧状态倒退覆盖）
+
+服务端在 `PUT /api/history/turn`、后台 `/api/ask` 完成回调及 `POST /api/history/cancel` 写入前，必须执行状态单调校验：
+1. **已完成态不可逆（`done` 最高优）**：一旦服务端某轮次已是 `status: "done"`，任何 `status: "pending"` 或 `status: "error"`（含取消/超时）请求均不得覆盖该轮次，直接忽略写入并返回当前 `done` 记录。
+2. **失败态防误回退**：若服务端某轮次已是 `status: "error"`，除非请求显式携带 `"retry": true`（用户点击「重试」），否则迟到的 `status: "pending"` 请求不得将其改回 `pending`。
+
+### 6.4 并发配额与数据留存策略
+
+- **每 IP 并发上限 = 1**：同一固定 IP 同时只允许运行 1 个 `/api/ask` 子进程；重复提交返回 `429` + `{"error": {"code": "BUSY_SAME_IP", "message": "你有一个问题仍在处理中，请等待完成或先停止。"}}`。
+- **条数与天数留存上限**：每个 IP 最多保留最近活跃的 **30 条**会话（按 `updatedAt` 淘汰最旧会话）；服务端定期清理超过 `HISTORY_RETENTION_DAYS`（默认 **30 天**）未更新的历史文件，磁盘文件权限固定为 `0600`。
 
 ## 7. 待 Linux Agent 确认
 

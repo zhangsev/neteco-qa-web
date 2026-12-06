@@ -1,11 +1,10 @@
 import { buildCarryContext, composeQuestion, createAskClient, formatLocation, isCodeSource, isSafeUrl } from './api.js';
 import { MOCK_COMMANDS } from './mock.js';
 import { highlightSnippet, renderMarkdown } from './markdown.js';
-import { createStore } from './store.js';
+import { createRemotePoller, createStore } from './store.js';
 
 const config = window.NETECO_QA_CONFIG || {};
 const client = createAskClient(config);
-const store = createStore(config);
 
 const SCOPES = Array.isArray(config.scopes)
   ? config.scopes
@@ -23,9 +22,21 @@ const els = {
   stopBtn: $('stopBtn'), sendBtn: $('sendBtn'),
 };
 
-let inflight = null; // { convId, turnId, ctrl }
+let inflight = null; // 统一结构：{ convId, turnId, ctrl?, remotePoll?, poller?, abortRemote? }
+let initializingRemote = client.mode === 'real' && config.serverHistory !== false;
 let activeScope = null; // { label, hint } | null
 const mdCache = new Map();
+
+const store = createStore({
+  ...config,
+  onStatusChange: () => updateStorageStatusUI(),
+});
+
+function releaseInflight() {
+  if (!inflight) return;
+  if (inflight.poller) inflight.poller.stop();
+  inflight = null;
+}
 
 // ---------- 小工具 ----------
 function h(tag, attrs = {}, ...children) {
@@ -68,7 +79,6 @@ async function copyText(text) {
   try {
     if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(text); return true; }
   } catch { /* 回退 */ }
-  // 内网通过 http://IP 访问不是安全上下文，Clipboard API 不可用，退回 execCommand
   const ta = h('textarea', { class: 'clip-helper', readonly: true });
   ta.value = text;
   document.body.append(ta);
@@ -112,13 +122,14 @@ function toast(msg) {
 // ---------- 范围快捷胶囊 ----------
 function renderScopeBar() {
   if (!els.scopeBar || !SCOPES.length) return;
+  const locked = !!inflight || initializingRemote;
   els.scopeBar.hidden = false;
   els.scopeBar.replaceChildren(
     h('span', { class: 'scope-label' }, '范围'),
     h('button', {
       type: 'button',
       class: 'scope-chip' + (!activeScope ? ' active' : ''),
-      disabled: !!inflight,
+      disabled: locked,
       'aria-pressed': String(!activeScope),
       onclick: () => { activeScope = null; renderScopeBar(); updateComposer(); els.question.focus(); },
     }, '全部'),
@@ -127,7 +138,7 @@ function renderScopeBar() {
       return h('button', {
         type: 'button',
         class: 'scope-chip' + (on ? ' active' : ''),
-        disabled: !!inflight,
+        disabled: locked,
         'aria-pressed': String(!!on),
         title: `优先在「${sc.hint}」相关模块/仓库检索`,
         onclick: () => { activeScope = on ? null : sc; renderScopeBar(); updateComposer(); els.question.focus(); },
@@ -178,7 +189,7 @@ function renderWelcome() {
     h('h2', {}, h('span', { class: 'wt-main' }, 'SPMS 技术问答'), h('span', { class: 'wt-ask' }, '有什么 SPMS 问题？')),
     h('p', {}, '回答由内网服务器上的 CodeAgentCLI 结合 SPMS 知识库和源码生成。请对照引用出处核实关键结论。'),
     h('div', { class: 'examples' }, EXAMPLES.map(({ tag, scope, q }) => h('button', { type: 'button', class: 'example', onclick: () => {
-      if (inflight) return;
+      if (inflight || initializingRemote) return;
       const foundScope = scope ? SCOPES.find((s) => s.label === scope) : null;
       if (foundScope) { activeScope = foundScope; renderScopeBar(); }
       els.question.value = q; autosize(els.question); updateComposer(); els.question.focus();
@@ -273,7 +284,7 @@ function wrapTables(root) {
 
 function renderAssistantTurn(conv, t) {
   if (t.status === 'pending') {
-    const secs = Math.floor((Date.now() - t.startedAt) / 1000);
+    const secs = Math.max(0, Math.floor((Date.now() - t.startedAt) / 1000));
     return h('div', { class: 'msg msg-bot pending', dataset: { turn: t.id } },
       h('div', { class: 'avatar', 'aria-hidden': 'true' }, 'S'),
       h('div', { class: 'bot-body' },
@@ -287,6 +298,7 @@ function renderAssistantTurn(conv, t) {
   if (t.status === 'error') {
     const e = t.error || {};
     const aborted = e.kind === 'aborted';
+    const locked = !!inflight || initializingRemote;
     const idLine = e.requestId
       ? h('div', { class: 'err-id' }, '请求 ID：', h('code', {}, e.requestId),
         h('button', { type: 'button', class: 'mini-btn', onclick: (ev) => copyWithFeedback(ev.currentTarget, e.requestId, '复制') }, '复制'),
@@ -301,13 +313,13 @@ function renderAssistantTurn(conv, t) {
           e.status ? h('div', { class: 'err-meta' }, `HTTP ${e.status}${e.code ? ` · ${e.code}` : ''}`) : null,
           idLine,
           h('div', { class: 'err-actions' },
-            h('button', { type: 'button', class: 'btn btn-primary btn-sm retry-btn', disabled: !!inflight, onclick: () => runTurn(conv.id, t.id) }, '重试'),
-            h('button', { type: 'button', class: 'btn btn-ghost btn-sm', disabled: !!inflight, onclick: () => editTurn(conv.id, t.id) }, '修改问题')))));
+            h('button', { type: 'button', class: 'btn btn-primary btn-sm retry-btn', disabled: locked, onclick: () => runTurn(conv.id, t.id, { retry: true }) }, '重试'),
+            h('button', { type: 'button', class: 'btn btn-ghost btn-sm', disabled: locked, onclick: () => editTurn(conv.id, t.id) }, '修改问题')))));
   }
   // done
   if (!mdCache.has(t.id)) mdCache.set(t.id, renderMarkdown(t.answer));
   const md = h('div', { class: 'markdown' });
-  md.innerHTML = mdCache.get(t.id); // 已经过 renderMarkdown 的转义与 DOMPurify 清洗
+  md.innerHTML = mdCache.get(t.id);
   wrapTables(md);
   const codeCount = Array.isArray(t.sources) ? t.sources.filter(isCodeSource).length : 0;
   const kbCount = Array.isArray(t.sources) ? t.sources.length - codeCount : 0;
@@ -351,14 +363,16 @@ function autosize(ta) {
 
 function updateComposer() {
   const busy = !!inflight;
+  const locked = busy || initializingRemote;
   els.question.readOnly = busy;
   els.context.readOnly = busy;
-  els.form.classList.toggle('busy', busy);
-  els.sendBtn.disabled = busy || !els.question.value.trim();
-  els.sendBtn.textContent = busy ? '等待回答…' : '发送';
+  els.form.classList.toggle('busy', locked);
+  els.sendBtn.disabled = locked || !els.question.value.trim();
+  els.sendBtn.classList.toggle('loading-remote', initializingRemote);
+  els.sendBtn.textContent = initializingRemote ? '正在加载历史…' : (busy ? '等待回答…' : '发送');
   els.stopBtn.hidden = !busy;
   if (els.scopeBar && SCOPES.length) {
-    for (const b of els.scopeBar.querySelectorAll('.scope-chip')) b.disabled = busy;
+    for (const b of els.scopeBar.querySelectorAll('.scope-chip')) b.disabled = locked;
   }
   const total = composeQuestion(els.question.value.trim(), els.context.value.trim(), activeScope?.hint || '').length;
   els.charCount.textContent = total > client.maxChars * 0.8 ? `${total} / ${client.maxChars}` : '';
@@ -369,7 +383,7 @@ function updateComposer() {
   els.ctxLinks.replaceChildren(...links.map((u) => h('span', { class: 'chip', title: u }, u.replace(/^https?:\/\//, ''))));
   const conv = store.active;
   const last = conv && conv.turns[conv.turns.length - 1];
-  els.carryPrev.hidden = !(last && last.status === 'done') || busy;
+  els.carryPrev.hidden = !(last && last.status === 'done') || locked;
 }
 
 function clearComposer() {
@@ -381,90 +395,87 @@ function clearComposer() {
 }
 
 function restoreComposerIfEmpty(t) {
-  if (!els.question.value.trim()) {
-    els.question.value = t.question;
-    els.context.value = t.context || '';
-    if (t.context) els.ctxBox.open = true;
-    if (t.scope) { activeScope = t.scope; renderScopeBar(); }
-    autosize(els.question);
-    autosize(els.context);
-  }
+  if (!t || els.question.value.trim()) return;
+  els.question.value = t.question;
+  els.context.value = t.context || '';
+  if (t.context) els.ctxBox.open = true;
+  if (t.scope) { activeScope = t.scope; renderScopeBar(); }
+  autosize(els.question);
+  autosize(els.context);
 }
 
-// ---------- 提交 / 重试 / 刷新后恢复轮询 ----------
+// ---------- 存储提示与有界恢复轮询 ----------
 function updateStorageStatusUI() {
   if (store.serverSynced) {
     if (els.ipBadge) {
       els.ipBadge.hidden = false;
       els.ipBadge.textContent = store.clientIp ? `终端 IP：${store.clientIp}` : '服务端同步已开启';
     }
-    els.storageNote.textContent = '对话已按当前固定 IP 保存在内网服务端，刷新、关闭浏览器或换浏览器均不丢失。';
+    if (store.syncError) {
+      els.storageNote.textContent = '服务端同步失败，记录暂存本机（网络恢复后自动重传）。';
+      els.storageNote.classList.add('sync-warn');
+    } else {
+      els.storageNote.textContent = '对话已按当前固定 IP 保存在内网服务端，刷新或重开浏览器不丢失。';
+      els.storageNote.classList.remove('sync-warn');
+    }
   } else {
     if (els.ipBadge) els.ipBadge.hidden = true;
-    els.storageNote.textContent = store.persistent
-      ? '对话已保存在当前电脑浏览器中，刷新或关闭页面后仍可查看。'
-      : '当前浏览器禁用了本地存储，对话只保留到刷新页面为止。';
+    els.storageNote.classList.remove('sync-warn');
+    if (!store.persistent) {
+      els.storageNote.textContent = '当前浏览器禁用了存储，对话只保留到刷新页面为止。';
+    } else if (!store.localPersist) {
+      els.storageNote.textContent = '公用电脑模式：对话只保存在当前标签页，关闭标签页后自动清除。';
+    } else {
+      els.storageNote.textContent = '对话已保存在当前电脑浏览器中，刷新或关闭页面后仍可查看。';
+    }
   }
 }
 
 function resumeRemotePolling(convId, turnId) {
   if (inflight) return;
-  let stopped = false;
-  let timer = null;
-  const poll = async () => {
-    if (stopped) return;
-    await store.refreshFromServer();
-    if (stopped) return;
-    const conv = store.get(convId);
-    const t = conv && conv.turns.find((x) => x.id === turnId);
-    if (!t || t.status !== 'pending') {
-      clearInterval(timer);
-      inflight = null;
+  const poller = createRemotePoller({
+    store,
+    convId,
+    turnId,
+    timeoutMs: client.timeoutMs || 300000,
+    graceMs: 30000,
+    pollIntervalMs: 2000,
+    maxConsecutiveErrors: 5,
+    onTick: () => renderHistory(),
+    onDone: ({ turn }) => {
+      releaseInflight();
       mdCache.delete(turnId);
-      if (t && t.status === 'error' && store.active && store.active.id === convId) restoreComposerIfEmpty(t);
+      if (turn && turn.status === 'error' && store.active && store.active.id === convId) {
+        restoreComposerIfEmpty(turn);
+      }
       render(store.active && store.active.id === convId);
-      return;
-    }
-    renderHistory();
-  };
-  timer = setInterval(poll, 2000);
+    },
+  });
   inflight = {
     convId,
     turnId,
     remotePoll: true,
-    abortRemote: async () => {
-      stopped = true;
-      clearInterval(timer);
-      await store.cancelRemoteTurn(turnId);
-      const conv = store.get(convId);
-      const t = conv && conv.turns.find((x) => x.id === turnId);
-      if (t) {
-        store.updateTurn(convId, turnId, {
-          status: 'error',
-          error: { kind: 'aborted', message: '已停止本次请求。', status: 0, code: '', requestId: '', sessionId: '', clientRequestId: t.clientRequestId || '' },
-        });
-        if (store.active && store.active.id === convId) restoreComposerIfEmpty(t);
-      }
-      inflight = null;
-      render(true);
-    },
+    poller,
+    abortRemote: () => poller.cancel(),
   };
   render(true);
 }
 
-async function runTurn(convId, turnId) {
+async function runTurn(convId, turnId, { retry = false } = {}) {
   if (inflight) { toast('上一个问题还在处理中，请稍候。'); return; }
   const conv = store.get(convId);
   const t = conv && conv.turns.find((x) => x.id === turnId);
   if (!t) return;
+  const isRetry = retry || t.status === 'error';
   const ctrl = new AbortController();
   inflight = { convId, turnId, ctrl };
-  store.updateTurn(convId, turnId, { status: 'pending', error: null, startedAt: Date.now() });
+  store.updateTurn(convId, turnId, { status: 'pending', error: null, startedAt: Date.now() }, { retry: isRetry });
   mdCache.delete(turnId);
   render(true);
+  let switchedToExistingPending = false;
   try {
     const meta = store.serverSynced
-      ? { conversation_id: convId, turn_id: turnId, raw_question: t.question, context: t.context || '', scope: t.scope || null }
+      ? { conversation_id: convId, turn_id: turnId, raw_question: t.question, context: t.context || '', scope: t.scope || null, retry: isRetry }
       : undefined;
     const res = await client.ask(composeQuestion(t.question, t.context, t.scope?.hint || ''), { signal: ctrl.signal, meta });
     store.updateTurn(convId, turnId, {
@@ -477,6 +488,21 @@ async function runTurn(convId, turnId) {
       durationMs: res.durationMs ?? (Date.now() - t.startedAt),
     });
   } catch (e) {
+    // S3：同一固定 IP 已有后台任务在运行时，自动拉取服务端状态并切入恢复轮询
+    if (e.status === 429 && e.code === 'BUSY_SAME_IP' && store.serverSynced) {
+      if (!isRetry) store.removeTurn(convId, turnId);
+      await store.refreshFromServer();
+      const pending = store.findPendingTurn();
+      if (pending) {
+        switchedToExistingPending = true;
+        releaseInflight();
+        restoreComposerIfEmpty(t);
+        store.setActive(pending.conv.id);
+        toast('你有一个问题仍在处理中，已自动切换并恢复等待。');
+        resumeRemotePolling(pending.conv.id, pending.turn.id);
+        return;
+      }
+    }
     store.updateTurn(convId, turnId, {
       status: 'error',
       error: {
@@ -489,16 +515,17 @@ async function runTurn(convId, turnId) {
         clientRequestId: e.clientRequestId || '',
       },
     });
-    // 请求失败或停止时，自动把问题回填输入框以便直接回车重试或修改
     if (store.active && store.active.id === convId) restoreComposerIfEmpty(t);
   } finally {
-    inflight = null;
-    render(store.active && store.active.id === convId);
+    if (!switchedToExistingPending) {
+      releaseInflight();
+      render(store.active && store.active.id === convId);
+    }
   }
 }
 
 function editTurn(convId, turnId) {
-  if (inflight) return;
+  if (inflight || initializingRemote) return;
   const conv = store.get(convId);
   const t = conv && conv.turns.find((x) => x.id === turnId);
   if (!t) return;
@@ -514,6 +541,7 @@ function editTurn(convId, turnId) {
 }
 
 function submit() {
+  if (initializingRemote) { toast('正在同步历史记录，请稍候…'); return; }
   if (inflight) { toast('上一个问题还在处理中，请稍候。'); return; }
   const q = els.question.value.trim();
   const ctx = els.context.value.trim();
@@ -525,7 +553,7 @@ function submit() {
   if (last && last.status === 'error' && last.question === q && (last.context || '') === ctx
       && (last.scope?.hint || '') === (activeScope?.hint || '')) {
     clearComposer();
-    runTurn(conv.id, last.id); // 同一问题失败后再次发送 = 重试，不新增轮次
+    runTurn(conv.id, last.id, { retry: true });
     return;
   }
   const t = store.addTurn(conv.id, q, ctx, activeScope ? { ...activeScope } : null);
@@ -534,6 +562,7 @@ function submit() {
 }
 
 function carryPrevious() {
+  if (initializingRemote || inflight) return;
   const conv = store.active;
   const last = conv && conv.turns[conv.turns.length - 1];
   if (!last || last.status !== 'done') return;
@@ -562,6 +591,7 @@ function setTheme(t) {
 function render(scrollToEnd = false) {
   renderHistory();
   renderThread(scrollToEnd);
+  renderScopeBar();
   updateComposer();
 }
 
@@ -577,7 +607,6 @@ function init() {
   if (window.matchMedia && window.matchMedia('(max-width: 820px)').matches) els.question.placeholder = '输入 SPMS 技术问题';
   updateStorageStatusUI();
 
-  renderScopeBar();
   syncThemeSwitch();
   for (const b of document.querySelectorAll('[data-theme-value]')) b.addEventListener('click', () => setTheme(b.dataset.themeValue));
   els.form.addEventListener('submit', (e) => { e.preventDefault(); submit(); });
@@ -592,19 +621,21 @@ function init() {
     if (inflight.ctrl) inflight.ctrl.abort();
   });
   els.carryPrev.addEventListener('click', carryPrevious);
-  const newChat = () => { store.newConversation(); activeScope = null; renderScopeBar(); setSidebar(false); render(true); if (!inflight) els.question.focus(); };
+  const newChat = () => {
+    if (initializingRemote) return;
+    store.newConversation(); activeScope = null; setSidebar(false); render(true); if (!inflight) els.question.focus();
+  };
   els.newChat.addEventListener('click', newChat);
   els.newChatMini.addEventListener('click', newChat);
   els.clearAll.addEventListener('click', () => {
     if (inflight) { toast('有请求正在进行，请先停止。'); return; }
     if (!store.conversations.some((c) => c.turns.length)) return;
     if (!window.confirm('确定清空全部历史对话吗？')) return;
-    store.clearAll(); mdCache.clear(); activeScope = null; renderScopeBar(); render(true);
+    store.clearAll(); mdCache.clear(); activeScope = null; render(true);
   });
   els.menuBtn.addEventListener('click', () => setSidebar(!els.app.classList.contains('sidebar-open')));
   els.scrim.addEventListener('click', () => setSidebar(false));
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape') setSidebar(false); });
-  // 代码块复制（Markdown 渲染出的按钮用事件委托）
   els.thread.addEventListener('click', (e) => {
     const btn = e.target.closest('.copy-code');
     if (!btn) return;
@@ -612,7 +643,6 @@ function init() {
     if (code) copyWithFeedback(btn, code.textContent, '复制代码');
   });
   window.addEventListener('beforeunload', (e) => {
-    // 若已启用服务端按 IP 后台保持，刷新页面不会中断请求，无需拦截弹窗
     if (inflight && !store.serverSynced) { e.preventDefault(); e.returnValue = ''; }
   });
   setInterval(() => {
@@ -621,7 +651,7 @@ function init() {
     const t = conv && conv.turns.find((x) => x.id === inflight.turnId);
     const root = t && els.thread.querySelector(`[data-turn="${t.id}"]`);
     if (!root) return;
-    const secs = Math.floor((Date.now() - t.startedAt) / 1000);
+    const secs = Math.max(0, Math.floor((Date.now() - t.startedAt) / 1000));
     const el = root.querySelector('.elapsed');
     const st = root.querySelector('.waiting-stage');
     if (el) el.textContent = `已等待 ${secs} 秒`;
@@ -632,18 +662,19 @@ function init() {
   render(true);
   els.question.focus();
 
-  // 异步探测并同步服务端按固定 IP 保存的历史记录（若未部署则平滑保留本机 localStorage）
-  store.initRemote().then((ok) => {
-    if (!ok) return;
-    updateStorageStatusUI();
-    const pending = store.findPendingTurn();
-    if (pending && !inflight) {
-      store.setActive(pending.conv.id);
-      resumeRemotePolling(pending.conv.id, pending.turn.id);
-    } else {
-      render(true);
-    }
-  });
+  if (initializingRemote) {
+    store.initRemote().finally(() => {
+      initializingRemote = false;
+      updateStorageStatusUI();
+      const pending = store.serverSynced ? store.findPendingTurn() : null;
+      if (pending && !inflight) {
+        store.setActive(pending.conv.id);
+        resumeRemotePolling(pending.conv.id, pending.turn.id);
+      } else {
+        render(true);
+      }
+    });
+  }
 }
 
 init();

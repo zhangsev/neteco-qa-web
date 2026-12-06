@@ -57,6 +57,7 @@ code, pre, kbd { font-family: "JetBrains Mono", Consolas, "SFMono-Regular", Menl
 .ip-badge { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 600; color: var(--accent); background: var(--accent-soft); border-radius: 6px; padding: 2px 8px; margin-bottom: 6px; font-variant-numeric: tabular-nums; }
 .ip-badge[hidden] { display: none; }
 .sidebar-foot p { margin: 0 0 6px; }
+.sidebar-foot p.sync-warn { color: var(--warn); font-weight: 500; }
 .link-btn { border: 0; background: none; padding: 0; color: var(--accent); font-size: inherit; }
 .link-btn:hover { text-decoration: underline; }
 .scrim { display: none; }

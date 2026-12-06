@@ -163,8 +163,8 @@ export function formatLocation(s) {
 }
 
 export function composeQuestion(q, ctx = '', scopeHint = '') {
-  const head = scopeHint ? `[检索范围提示：${scopeHint}]\n${q}` : q;
-  return ctx ? `${head}\n\n---\n补充信息：\n${ctx}` : head;
+  const extra = [scopeHint ? `模块：${scopeHint}` : '', String(ctx || '').trim()].filter(Boolean).join('\n');
+  return extra ? `${q}\n\n---\n补充信息：\n${extra}` : q;
 }
 
 export function buildCarryContext(turn) {

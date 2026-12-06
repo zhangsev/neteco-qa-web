@@ -23,13 +23,14 @@ public/                 页面源码（可直接作为静态目录）
   js/api.js             接口适配层：请求、超时/停止、错误解析、sources 归一化
   js/mock.js            模拟接口（浏览器与 server.mjs 共用）
   js/markdown.js        安全 Markdown 渲染
-  js/store.js           对话历史（仅 sessionStorage）
+  js/store.js           对话历史（本机 localStorage/sessionStorage + 按固定 IP 服务端增量同步）
   js/app.js             界面逻辑
   vendor/               预打包第三方库及许可证
 server.mjs              开发 / 预览 / 轻量生产服务器（静态 + 模拟 API + 反向代理）
 scripts/build.mjs       生成部署目录 dist/
 deploy/                 nginx 配置、安全头片段、systemd 备选方案
 docs/api-contract.md    与 Linux Agent 的接口约定（联调以此为准）
+docs/ask-server-history.md  Linux Agent `ask_server.py` 按固定 IP 历史同步改造与上线指南
 tests/                  单元测试与 Playwright 端到端验证
 ```
 
@@ -138,13 +139,24 @@ curl -s -X POST http://<QA_HOST_IP>/api/ask -H 'Content-Type: application/json' 
 
 注意事项：
 
-- **nginx 的 `proxy_read_timeout`（300 秒）要大于 CodeAgentCLI 的执行超时**，否则长问题会被网关先断开，返回 504。
-- 回滚：把 `current` 指回上一个版本即可。
+- **nginx 的 `proxy_read_timeout`（330 秒）要大于 CodeAgentCLI 的执行超时（300 秒）**，否则长问题会被网关先断开，返回 504。
+- **上线顺序要求**：`deploy/nginx-neteco-qa.conf` 中开启了 `proxy_ignore_client_abort on`，**必须先升级重启支持 `/api/history/cancel` 的 `ask_server.py`（详见 `docs/ask-server-history.md`），确认 `/api/history` 返回 200 后再 `reload nginx`**，防止点「停止」无法回收后台子进程。
+- 回滚：把 `current` 指回上一个版本即可；若需回滚 `ask_server.py`，请先关闭 nginx 的 `proxy_ignore_client_abort` 并 reload。
 - 主机上没有 nginx 时，可以用 `deploy/neteco-qa-web.service`：用 Node 托管 `dist/` 并转发 `/api`。这种方式需要部署整个仓库，因为 `server.mjs` 依赖 `public/js/mock.js`。
 - 用 `http://IP` 访问时，浏览器不把页面当作安全上下文，Clipboard API 不可用。复制功能已自动退回 `execCommand('copy')`，不影响使用。
-- 对话历史只存在 `sessionStorage` 里，关闭标签页就清除，新标签页之间也不共享。`localStorage` 里只有界面风格这一项，不写 IndexedDB 或 Cookie。
 
-## 首版范围
+## 隐私与合规说明（按固定 IP 保存历史）
 
-- 已实现：默认 / 经典两套界面（另有隐藏的前卫风格），单轮问答（多轮展示，每次只提交当前问题）、补充文本与链接、等待计时与停止、防重复提交、失败重试与修改、复制答案/代码/路径、安全 Markdown、引用展示（缺失如实提示）、窄屏抽屉式侧栏。
-- 未实现：文件上传、流式输出、登录鉴权（依赖内网访问控制）、服务端会话。
+1. **固定 IP 仅作会话便利关联，不等同于身份认证（IP ≠ Auth）**
+   - 本功能面向「每台办公 PC 分配固定内网 IP」的研发内网环境，用于解决刷新页面任务丢失及跨浏览器恢复历史问题，**不具备账号鉴权与机密隔离能力**。请勿在提问或补充信息中输入密码、私钥、Token 等敏感凭据。
+2. **共用工位、DHCP、VPN 与 NAT 网关场景限制**
+   - 若办公网某网段启用了 DHCP 动态租约变更、多人共用一台测试机/公用终端，或通过统一 VPN / NAT 出口网关访问问答主机（导致多人在 `nginx` 侧呈现相同 `$remote_addr`），相同 IP 下将共享对话历史与单并发配额（`429 BUSY_SAME_IP`）。
+   - 对于公用终端或 NAT 共享环境，可在 `config.js` 中设置 `localPersist: false`（本地仅使用 `sessionStorage`，关闭标签页即销毁，且自动清理遗留 `localStorage`）以及 `serverHistory: false`（关闭服务端按 IP 历史同步）。
+3. **数据最小化、留存周期与一键清空**
+   - 每台客户端 IP 最多保留最近活跃的 **30 条**对话；服务端历史文件权限严格限制为 `0600`，并按 `HISTORY_RETENTION_DAYS`（默认 **30 天**）自动清理过期历史。
+   - 用户点击左侧栏「清空」按钮时，将同步清除浏览器 `localStorage`、`sessionStorage`、待同步重试队列以及服务端对应 IP 的全部历史记录。
+
+## 功能范围
+
+- 已实现：默认 / 经典 / 深色三套界面，模块检索范围胶囊，多轮展示与「带上上一轮」源码路径继承，补充文本与链接，分阶段等待计时与远程停止，按固定 IP 增量历史同步与 F5 刷新不断任务，每 IP 并发保护，失败重试与修改，复制答案/代码/路径，安全 Markdown，源码与知识库分组引用展示，窄屏抽屉式侧栏。
+- 未实现：文件上传、流式输出、账号登录鉴权（依赖内网访问控制）。

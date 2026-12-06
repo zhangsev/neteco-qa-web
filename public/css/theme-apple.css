@@ -240,6 +240,8 @@ html[data-theme="apple"] #sendBtn {
   width: 36px; height: 36px; padding: 0; border-radius: 50%; font-size: 0; display: grid; place-items: center; flex: none;
 }
 html[data-theme="apple"] #sendBtn::before { content: "↑"; font-size: 19px; font-weight: 700; line-height: 1; }
+html[data-theme="apple"] #sendBtn.loading-remote { width: auto; padding: 0 14px; border-radius: 999px; font-size: 12px; }
+html[data-theme="apple"] #sendBtn.loading-remote::before { content: none; }
 html[data-theme="apple"] #sendBtn:disabled { background: rgba(0, 122, 255, .35); opacity: 1; }
 html[data-theme="apple"] #stopBtn { background: var(--fill); color: var(--text); }
 html[data-theme="apple"] .toast { background: rgba(29, 29, 31, .88); backdrop-filter: blur(10px); border-radius: 12px; }

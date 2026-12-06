@@ -6,9 +6,11 @@
 window.NETECO_QA_CONFIG = {
   mode: 'mock',
   apiUrl: '/api/ask',
-  // 服务端按固定 IP 保存历史记录接口（GET/PUT/DELETE /api/history；未部署该接口时自动降级为本机 localStorage 持久保存）
+  // 服务端按固定 IP 保存历史记录接口（未部署该接口时自动降级为本机存储）
   historyUrl: '/api/history',
   serverHistory: true,
+  // 本机持久保存开关：true 使用 localStorage（专人固定电脑）；公用电脑可设为 false 退回 sessionStorage（关页即清）
+  localPersist: true,
   // CodeAgentCLI 检索知识库与源码可能较慢，前端超时略大于服务端超时
   timeoutMs: 300000,
   maxQuestionChars: 8000,
