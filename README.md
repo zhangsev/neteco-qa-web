@@ -140,7 +140,7 @@ curl -s -X POST http://<QA_HOST_IP>/api/ask -H 'Content-Type: application/json' 
 注意事项：
 
 - **nginx 的 `proxy_read_timeout`（330 秒）要大于 CodeAgentCLI 的执行超时（300 秒）**，否则长问题会被网关先断开，返回 504。
-- **上线顺序要求**：`deploy/nginx-neteco-qa.conf` 中开启了 `proxy_ignore_client_abort on`，**必须先升级重启支持 `/api/history/cancel` 的 `ask_server.py`（详见 `docs/ask-server-history.md`），确认 `/api/history` 返回 200 后再 `reload nginx`**，防止点「停止」无法回收后台子进程。
+- **上线顺序要求（后端 → nginx → 前端）**：`deploy/nginx-neteco-qa.conf` 中开启了 `proxy_ignore_client_abort on` 及 `/api/history/turn` 等增量路由，**必须按「1) 升级重启支持 `/api/history/cancel` 的 `ask_server.py` → 2) 更新并 `reload nginx` → 3) 切换前端 `dist/`」顺序执行**（详见 `docs/ask-server-history.md`），既防止点「停止」无法回收后台子进程，也避免新前端命中旧 nginx 路由返回 404。
 - 回滚：把 `current` 指回上一个版本即可；若需回滚 `ask_server.py`，请先关闭 nginx 的 `proxy_ignore_client_abort` 并 reload。
 - 主机上没有 nginx 时，可以用 `deploy/neteco-qa-web.service`：用 Node 托管 `dist/` 并转发 `/api`。这种方式需要部署整个仓库，因为 `server.mjs` 依赖 `public/js/mock.js`。
 - 用 `http://IP` 访问时，浏览器不把页面当作安全上下文，Clipboard API 不可用。复制功能已自动退回 `execCommand('copy')`，不影响使用。

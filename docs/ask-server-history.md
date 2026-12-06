@@ -24,6 +24,7 @@
      - 若已存在轮次为 `status == "done"`，拒绝任何 `status != "done"`（如迟到的 `pending`、网络重试、或完成瞬间的 `cancel`）覆盖，直接保留原 `done` 结果。
      - 若已存在轮次为 `status == "error"`，仅当 `/api/ask` 收到显式 `"retry": true` 时才允许将其转为 `"pending"`。
    - 每个 IP 最多保留最近活跃的 **30 条**会话（按 `updatedAt` 降序截断）。
+   - **删除接口必须幂等**：`DELETE /api/history`、`DELETE /api/history?id=`、`DELETE /api/history/turn` 删除不存在的对象时也必须返回 `200 {"ok": true}`；`404` 仅用于表示历史接口本身未启用，前端探测确认后会切换为本机保存。
 
 4. **每 IP 单并发与子进程组生命周期管理**
    - **每 IP 并发上限 = 1**：同一客户端 IP 若已有在途 `CodeAgentCLI` 子进程，`POST /api/ask` 立即返回 `HTTP 429`，并附带当前正在执行的 `conversation_id` 与 `turn_id`：
@@ -575,19 +576,19 @@ finally:
      curl -sS -i http://127.0.0.1:18080/api/history
      # 期望：HTTP/1.1 200 OK，返回 {"ip": "127.0.0.1", "active_id": null, "conversations": []}
      ```
-2. **部署新版前端静态产物 `dist/`**
+2. **更新 `nginx` 配置并平滑重载**（先配通 `/api/history/turn` 与 `/api/history/active` 增量路由，避免新前端上线时命中旧 nginx 的 404 触发降级）
+   - 同步新版 `deploy/nginx-neteco-qa.conf`（含 `/api/history/turn`、`/api/history/active`、`X-Forwarded-For ""` 及 `proxy_ignore_client_abort on`）。
+   - 校验并重载：
+     ```bash
+     nginx -t && systemctl reload nginx
+     ```
+3. **部署新版前端静态产物 `dist/`**
    ```bash
    VER=$(date +%Y%m%d%H%M)
    mkdir -p /opt/agent-workspace/web/neteco-qa/releases/$VER
    tar xzf neteco-qa-web-dist.tgz -C /opt/agent-workspace/web/neteco-qa/releases/$VER
    ln -sfn /opt/agent-workspace/web/neteco-qa/releases/$VER /opt/agent-workspace/web/neteco-qa/current
    ```
-3. **更新 `nginx` 配置并平滑重载**
-   - 同步新版 `deploy/nginx-neteco-qa.conf`（含 `/api/history/turn`、`/api/history/active`、`X-Forwarded-For ""` 及 `proxy_ignore_client_abort on`）。
-   - 校验并重载：
-     ```bash
-     nginx -t && systemctl reload nginx
-     ```
 
 ### 紧急回滚步骤
 

@@ -727,11 +727,17 @@ test('第三轮回归：删除墓碑防复活、removeTurn 无条件同步、404
     assert.equal(sRetry.syncError, true);
     assert.equal(sRetry.pendingSyncCount, 1);
 
-    // 网络恢复后不做任何人工操作，等待退避定时器自动重传清空队列
+    // 网络恢复后不做任何人工操作，等待退避定时器自动重传清空队列（宽容上限防慢机器偶发超时，兼容 Node >= 18）
+    const waitFor = async (fn, maxMs = 1500) => {
+      const deadline = Date.now() + maxMs;
+      while (Date.now() < deadline) {
+        if (fn()) return;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.ok(fn(), 'waitFor timed out');
+    };
     transientFail = false;
-    await new Promise((r) => setTimeout(r, 70));
-    assert.equal(sRetry.pendingSyncCount, 0);
-    assert.equal(sRetry.syncError, false);
+    await waitFor(() => sRetry.pendingSyncCount === 0 && sRetry.syncError === false);
 
     // 再测试 online 事件立即唤醒重传（设极长 retryBaseMs 排除定时器干扰）
     const sOnline = createStore({ mode: 'real', retryBaseMs: 60000, retryMaxMs: 60000 });
@@ -747,11 +753,232 @@ test('第三轮回归：删除墓碑防复活、removeTurn 无条件同步、404
     transientFail = false;
     assert.ok(listeners.has('online'));
     listeners.get('online')();
-    await new Promise((r) => setTimeout(r, 20));
-    assert.equal(sOnline.pendingSyncCount, 0);
-    assert.equal(sOnline.syncError, false);
+    await waitFor(() => sOnline.pendingSyncCount === 0 && sOnline.syncError === false);
   } finally {
     for (const st of storesToDispose) st.dispose();
+    globalThis.fetch = origFetch;
+    delete globalThis.window;
+  }
+});
+
+test('第四轮回归（1/5）：降级期间调用 clearAll 仍写入队列，恢复后自动发 DELETE /api/history 且不复活旧对话', async () => {
+  const origFetch = globalThis.fetch;
+  const ls = memStorage();
+  globalThis.window = { localStorage: ls, sessionStorage: memStorage() };
+  let endpointMissing = false;
+  const sentRequests = [];
+  const serverConvs = [
+    { id: 'c-stale', title: '服务端旧对话', createdAt: 1, updatedAt: 50, turns: [{ id: 't-s1', question: 'qs', status: 'done', answer: 'as', sources: [] }] },
+  ];
+  const st = createStore({ mode: 'real', autoRetry: false });
+  try {
+    globalThis.fetch = async (url, init = {}) => {
+      const method = init.method || 'GET';
+      sentRequests.push({ method, url: String(url) });
+      if (endpointMissing) return { ok: false, status: 404 };
+      if (method === 'GET') {
+        return { ok: true, status: 200, json: async () => ({ ip: '10.0.0.31', active_id: 'c-stale', conversations: serverConvs }) };
+      }
+      if (method === 'DELETE' && String(url) === '/api/history') {
+        serverConvs.length = 0;
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    };
+
+    await st.initRemote();
+    assert.equal(st.conversations.length, 1);
+
+    // PUT 返回 404 且探测 GET 也返回 404 -> 页面进入降级状态
+    endpointMissing = true;
+    const cTmp = st.newConversation();
+    const tTmp = st.addTurn(cTmp.id, '触发降级', '');
+    st.updateTurn(cTmp.id, tTmp.id, { status: 'done', answer: 'a', sources: [] });
+    await st.flushSyncQueue();
+    assert.equal(st.serverDowngraded, true);
+    assert.equal(st.serverSynced, false);
+
+    // 降级期间用户点击「清空」
+    await st.clearAll();
+    const qAfterClear = JSON.parse(ls.getItem(SYNC_QUEUE_KEY) || '[]');
+    assert.ok(qAfterClear.some((op) => op.key === 'clear_all'), '降级期间 clearAll 必须入队持久化');
+
+    // 接口恢复 200 后执行 tryRecoverRemote：合并时不显示旧对话，且自动发出 DELETE /api/history
+    endpointMissing = false;
+    const okRec = await st.tryRecoverRemote();
+    assert.equal(okRec, true);
+    await st.flushSyncQueue();
+    assert.equal(st.serverSynced, true);
+    assert.equal(st.serverDowngraded, false);
+    assert.equal(st.conversations.filter((c) => c.turns.length > 0).length, 0, '旧对话不得复活');
+    assert.ok(sentRequests.some((r) => r.method === 'DELETE' && r.url === '/api/history'));
+  } finally {
+    st.dispose();
+    globalThis.fetch = origFetch;
+    delete globalThis.window;
+  }
+});
+
+test('第四轮回归（2/5）：DELETE 返回 404 按幂等成功处理，不降级且不进死信', async () => {
+  const origFetch = globalThis.fetch;
+  globalThis.window = { localStorage: memStorage(), sessionStorage: memStorage() };
+  const st = createStore({ mode: 'real', autoRetry: false });
+  try {
+    globalThis.fetch = async (_url, init = {}) => {
+      const method = init.method || 'GET';
+      if (method === 'GET') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ip: '10.0.0.32',
+            active_id: 'c-x',
+            conversations: [{ id: 'c-x', title: '待删', createdAt: 1, updatedAt: 10, turns: [{ id: 't-x', question: 'q', status: 'done', answer: 'a', sources: [] }] }],
+          }),
+        };
+      }
+      if (method === 'DELETE') return { ok: false, status: 404 };
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    };
+
+    await st.initRemote();
+    st.remove('c-x');
+    await st.flushSyncQueue();
+    assert.equal(st.serverSynced, true);
+    assert.equal(st.serverDowngraded, false);
+    assert.equal(st.pendingSyncCount, 0);
+    assert.equal(st.syncDeadCount, 0);
+  } finally {
+    st.dispose();
+    globalThis.fetch = origFetch;
+    delete globalThis.window;
+  }
+});
+
+test('第四轮回归（3/5）：单条 PUT 返回 404 但探测 GET 返回 200 时，仅该条进死信，不降级且后续 PUT 正常发出', async () => {
+  const origFetch = globalThis.fetch;
+  globalThis.window = { localStorage: memStorage(), sessionStorage: memStorage() };
+  const succeededTurns = [];
+  const st = createStore({ mode: 'real', autoRetry: false });
+  try {
+    globalThis.fetch = async (url, init = {}) => {
+      const method = init.method || 'GET';
+      if (method === 'GET') {
+        return { ok: true, status: 200, json: async () => ({ ip: '10.0.0.33', active_id: null, conversations: [] }) };
+      }
+      if (method === 'PUT' && String(url).endsWith('/turn')) {
+        const body = JSON.parse(init.body);
+        if (body.turn.question === '异常404轮次') return { ok: false, status: 404 };
+        succeededTurns.push(body.turn.question);
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    };
+
+    await st.initRemote();
+    const c1 = st.newConversation();
+    const t1 = st.addTurn(c1.id, '异常404轮次', '');
+    st.updateTurn(c1.id, t1.id, { status: 'done', answer: 'a1', sources: [] });
+
+    const c2 = st.newConversation();
+    const t2 = st.addTurn(c2.id, '正常后续轮次', '');
+    st.updateTurn(c2.id, t2.id, { status: 'done', answer: 'a2', sources: [] });
+
+    await st.flushSyncQueue();
+    assert.equal(st.serverSynced, true);
+    assert.equal(st.serverDowngraded, false);
+    assert.equal(st.syncDeadCount, 1);
+    assert.equal(st.pendingSyncCount, 0);
+    assert.deepEqual(succeededTurns, ['正常后续轮次']);
+  } finally {
+    st.dispose();
+    globalThis.fetch = origFetch;
+    delete globalThis.window;
+  }
+});
+
+test('第四轮回归（4/5）：降级后定时器自动探测恢复，并将降级期间完成的轮次自动补传服务端', async () => {
+  const origFetch = globalThis.fetch;
+  globalThis.window = { localStorage: memStorage(), sessionStorage: memStorage() };
+  let backendUp = true;
+  const uploadedQuestions = [];
+  const st = createStore({ mode: 'real', recoverBaseMs: 25, recoverMaxMs: 80, retryBaseMs: 25 });
+  try {
+    globalThis.fetch = async (url, init = {}) => {
+      const method = init.method || 'GET';
+      if (!backendUp) return { ok: false, status: 404 };
+      if (method === 'GET') {
+        return { ok: true, status: 200, json: async () => ({ ip: '10.0.0.34', active_id: null, conversations: [] }) };
+      }
+      if (method === 'PUT' && String(url).endsWith('/turn')) {
+        uploadedQuestions.push(JSON.parse(init.body).turn.question);
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    };
+
+    await st.initRemote();
+    // 后端下线触发降级
+    backendUp = false;
+    await st.refreshFromServer();
+    assert.equal(st.serverDowngraded, true);
+    assert.equal(st.serverSynced, false);
+
+    // 降级期间用户完成了一轮新问答（此时仅保存在本地）
+    const cOff = st.newConversation();
+    const tOff = st.addTurn(cOff.id, '降级期间完成的提问', '');
+    st.updateTurn(cOff.id, tOff.id, { status: 'done', answer: '降级期间回答', sources: [] });
+    assert.equal(uploadedQuestions.length, 0);
+
+    // 后端恢复 200，不执行任何手工操作，等待自动恢复定时器探测并补传该轮次
+    backendUp = true;
+    const deadline = Date.now() + 1500;
+    while (Date.now() < deadline && (!st.serverSynced || !uploadedQuestions.includes('降级期间完成的提问'))) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(st.serverSynced, true);
+    assert.equal(st.serverDowngraded, false);
+    assert.ok(uploadedQuestions.includes('降级期间完成的提问'));
+  } finally {
+    st.dispose();
+    globalThis.fetch = origFetch;
+    delete globalThis.window;
+  }
+});
+
+test('第四轮回归（5/5）：降级后触发 window online 事件立即唤醒恢复，无需等待定时器', async () => {
+  const origFetch = globalThis.fetch;
+  const listeners = new Map();
+  globalThis.window = {
+    localStorage: memStorage(),
+    sessionStorage: memStorage(),
+    addEventListener: (ev, fn) => listeners.set(ev, fn),
+    removeEventListener: (ev) => listeners.delete(ev),
+  };
+  let backendUp = true;
+  const st = createStore({ mode: 'real', recoverBaseMs: 300000, recoverMaxMs: 300000 });
+  try {
+    globalThis.fetch = async (_url, _init = {}) => {
+      if (!backendUp) return { ok: false, status: 404 };
+      return { ok: true, status: 200, json: async () => ({ ip: '10.0.0.35', active_id: null, conversations: [] }) };
+    };
+
+    await st.initRemote();
+    backendUp = false;
+    await st.refreshFromServer();
+    assert.equal(st.serverDowngraded, true);
+    assert.equal(st.serverSynced, false);
+
+    // 定时器设为 300 秒不会触发；触发 online 事件后应立即恢复同步
+    backendUp = true;
+    assert.ok(listeners.has('online'));
+    listeners.get('online')();
+    const deadline = Date.now() + 1500;
+    while (Date.now() < deadline && !st.serverSynced) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(st.serverSynced, true);
+    assert.equal(st.serverDowngraded, false);
+  } finally {
+    st.dispose();
     globalThis.fetch = origFetch;
     delete globalThis.window;
   }

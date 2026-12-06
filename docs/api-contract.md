@@ -153,6 +153,8 @@ curl -sS -i -X POST http://<QA_HOST_IP>/api/ask -H 'Content-Type: application/js
 | `DELETE /api/history?id=<cid>` | 可选 `id` | 传 `id` 删除单条对话；不传 `id` 清空该 IP 下全部历史对话 |
 | `POST /api/history/cancel` | `{"turn_id": "..."}` | 向该 IP 正在运行的对应 CLI 进程组发送信号终止任务，并将该轮标记为 `error`（`kind: "aborted"`） |
 
+> **删除幂等约定**：`DELETE /api/history`、`DELETE /api/history?id=`、`DELETE /api/history/turn` 删除不存在的会话或轮次时也应返回 `200 {"ok": true}`。`404` 仅表示 `/api/history` 接口本身未启用，前端确认接口返回 `404` 后将切换为本机保存。
+
 ### 6.3 轮次状态单调优先级（防旧状态倒退覆盖）
 
 服务端在 `PUT /api/history/turn`、后台 `/api/ask` 完成回调及 `POST /api/history/cancel` 写入前，必须执行状态单调校验：

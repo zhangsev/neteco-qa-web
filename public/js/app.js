@@ -29,7 +29,10 @@ const mdCache = new Map();
 
 const store = createStore({
   ...config,
-  onStatusChange: () => updateStorageStatusUI(),
+  onStatusChange: () => {
+    updateStorageStatusUI();
+    if (els.history && !inflight && !initializingRemote) renderHistory();
+  },
 });
 
 function releaseInflight() {

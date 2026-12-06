@@ -1,9 +1,10 @@
-// 对话历史存储（加固版 v3）：
+// 对话历史存储（加固版 v4）：
 // 1. 本地存储：默认使用 localStorage 持久保存；config.localPersist=false 时退回 sessionStorage 且默认关闭按 IP 服务端同步。
 // 2. 服务端按固定 IP 增量同步（探测 GET /api/history 可用时启用，严格 3 秒超时保护，不阻塞等待后台队列）：
 //    - 仅由服务端 /api/ask 写入 pending 状态；前端只通过 PUT /api/history/turn 同步终态轮次。
 //    - 发送队列共享 activeFlush Promise 并按对象引用出队，合并远端数据时自动过滤待执行的 clear_all / del_conv / del_turn 墓碑，杜绝删除项复活。
-//    - 仅 400/413/422 记入死信队列；404/405（后端回滚）自动降级为本机保存并保留待同步队列；5xx/网络异常采用指数退避定时器 + online 事件自动重传。
+//    - DELETE 返回 404 按幂等成功处理；PUT 返回 404/405 时先通过 GET /api/history 二次探测确认接口下线才切换降级；仅确认接口存活时的单条 400/404/405/413/422 记入死信。
+//    - 降级期间的删除/清空操作持续入队保留，且通过退避定时器（60s→300s）与 online 事件自动探测恢复，恢复后自动补传降级期间完成的问答并冲刷删除队列。
 
 import { normalizeSources } from './api.js';
 
@@ -17,6 +18,8 @@ const REFRESH_TIMEOUT_MS = 5000;
 const SYNC_OP_TIMEOUT_MS = 10000;
 const RETRY_BASE_MS = 2000;
 const RETRY_MAX_MS = 60000;
+const RECOVER_BASE_MS = 60000;
+const RECOVER_MAX_MS = 300000;
 
 const uid = (p) => p + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 
@@ -133,6 +136,8 @@ export function createStore(config = {}) {
   const syncOpTimeoutMs = Number(config.syncOpTimeoutMs) > 0 ? Number(config.syncOpTimeoutMs) : SYNC_OP_TIMEOUT_MS;
   const retryBaseMs = Number(config.retryBaseMs) > 0 ? Number(config.retryBaseMs) : RETRY_BASE_MS;
   const retryMaxMs = Number(config.retryMaxMs) > 0 ? Number(config.retryMaxMs) : RETRY_MAX_MS;
+  const recoverBaseMs = Number(config.recoverBaseMs) > 0 ? Number(config.recoverBaseMs) : RECOVER_BASE_MS;
+  const recoverMaxMs = Number(config.recoverMaxMs) > 0 ? Number(config.recoverMaxMs) : RECOVER_MAX_MS;
   const autoRetry = config.autoRetry !== false;
   const gitUrlTemplate = typeof config.gitUrlTemplate === 'string' ? config.gitUrlTemplate.trim() : '';
   const onStatusChange = typeof config.onStatusChange === 'function' ? config.onStatusChange : null;
@@ -146,8 +151,11 @@ export function createStore(config = {}) {
   let pendingQueue = []; // [{ key, method, url, body, convId?, turnId? }]
   let deadQueue = [];    // [{ key, method, url, status, failedAt, convId?, turnId? }]
   let activeFlush = null;
+  let activeRecover = null;
   let wakeRequested = false;
   let retryTimer = null;
+  let recoverTimer = null;
+  let recoverAttempts = 0;
 
   // 公用电脑模式 (localPersist: false) 下主动清掉遗留的 localStorage 历史与同步队列确保隐私
   if (!localPersist && ls) {
@@ -203,6 +211,13 @@ export function createStore(config = {}) {
     }
   }
 
+  function clearRecoverTimer() {
+    if (recoverTimer !== null) {
+      clearTimeout(recoverTimer);
+      recoverTimer = null;
+    }
+  }
+
   function scheduleRetry() {
     if (!autoRetry || !serverSynced || !pendingQueue.length || retryTimer !== null) return;
     const exp = Math.min(6, Math.max(0, consecutiveSyncFails - 1));
@@ -212,6 +227,18 @@ export function createStore(config = {}) {
       if (serverSynced && pendingQueue.length) void flushQueue();
     }, delay);
     if (retryTimer && typeof retryTimer.unref === 'function') retryTimer.unref();
+  }
+
+  function scheduleRecoveryProbe() {
+    if (!autoRetry || serverSynced || !serverDowngraded || recoverTimer !== null) return;
+    const delay = Math.min(recoverMaxMs, recoverBaseMs * (2 ** Math.min(3, recoverAttempts)));
+    recoverTimer = setTimeout(async () => {
+      recoverTimer = null;
+      recoverAttempts += 1;
+      const recovered = await api.tryRecoverRemote();
+      if (!recovered) scheduleRecoveryProbe();
+    }, delay);
+    if (recoverTimer && typeof recoverTimer.unref === 'function') recoverTimer.unref();
   }
 
   function saveQueue() {
@@ -259,13 +286,14 @@ export function createStore(config = {}) {
 
   function downgradeOnMissingEndpoint() {
     clearRetryTimer();
-    if (serverSynced || !serverDowngraded) {
-      serverSynced = false;
-      serverDowngraded = true;
-      syncError = false;
-      consecutiveSyncFails = 0;
-      notifyStatus();
-    }
+    const changed = serverSynced || !serverDowngraded;
+    serverSynced = false;
+    serverDowngraded = true;
+    syncError = false;
+    consecutiveSyncFails = 0;
+    recoverAttempts = 0;
+    scheduleRecoveryProbe();
+    if (changed) notifyStatus();
   }
 
   function setSyncFailureState(failed) {
@@ -336,6 +364,23 @@ export function createStore(config = {}) {
     }
   }
 
+  // 探测历史接口本身是否还在：'ok' | 'missing' | 'unknown'
+  async function probeHistoryEndpoint() {
+    try {
+      const res = await fetchWithTimeout(historyUrl, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        credentials: 'same-origin',
+        cache: 'no-store',
+      }, refreshTimeoutMs);
+      if (res.ok) return 'ok';
+      if (isBackendMissingStatus(res.status)) return 'missing';
+      return 'unknown';
+    } catch {
+      return 'unknown';
+    }
+  }
+
   function flushQueue() {
     if (!serverSynced || !pendingQueue.length) return Promise.resolve(true);
     if (activeFlush) return activeFlush;
@@ -357,13 +402,33 @@ export function createStore(config = {}) {
             continue;
           }
           if (isBackendMissingStatus(res.status)) {
-            // Should-fix #2：404/405 代表后端历史接口已回滚或未启用，保留队列并切换回本机保存
-            saveQueue();
-            downgradeOnMissingEndpoint();
-            return false;
-          }
-          if (isDeadLetterStatus(res.status)) {
-            // B3 & Should-fix #2：仅 400/413/422 移入死信队列，保留本地数据且不阻塞后续操作
+            // DELETE 返回 404：对象已不存在，按幂等成功处理
+            if (op.method === 'DELETE' && res.status === 404) {
+              pendingQueue.splice(curIdx, 1);
+              markSyncedOnSuccess(op);
+              continue;
+            }
+            // PUT 返回 404/405（或 DELETE 返回 405）：先探测整个历史接口是否真的已下线
+            const probe = await probeHistoryEndpoint();
+            const idx2 = pendingQueue.indexOf(op);
+            if (idx2 < 0) {
+              saveQueue();
+              continue;
+            }
+            if (probe === 'missing') {
+              saveQueue();
+              downgradeOnMissingEndpoint();
+              return false;
+            }
+            if (probe === 'ok') {
+              // 接口本身正常，仅当前单条请求被拒：移入死信，不阻塞后续同步
+              pendingQueue.splice(idx2, 1);
+              saveQueue();
+              enqueueDead(op, res.status);
+              continue;
+            }
+            // probe === 'unknown'（探测遇到临时网络抖动或 502），走下方临时失败重试逻辑
+          } else if (isDeadLetterStatus(res.status)) {
             pendingQueue.splice(curIdx, 1);
             saveQueue();
             enqueueDead(op, res.status);
@@ -390,6 +455,11 @@ export function createStore(config = {}) {
   }
 
   const onWindowOnline = () => {
+    if (serverDowngraded && !serverSynced) {
+      clearRecoverTimer();
+      void api.tryRecoverRemote();
+      return;
+    }
     if (!serverSynced || !pendingQueue.length) return;
     clearRetryTimer();
     consecutiveSyncFails = 0;
@@ -400,10 +470,15 @@ export function createStore(config = {}) {
     globalThis.window.addEventListener('online', onWindowOnline);
   }
 
+  // 已同步时全部入队；降级期间仍持久化删除类操作，待恢复后先清理再同步
+  function shouldPersistOp(op) {
+    return serverSynced || (serverDowngraded && isDeleteOp(op));
+  }
+
   function syncOp(op) {
-    if (!serverSynced) return Promise.resolve(false);
+    if (!shouldPersistOp(op)) return Promise.resolve(false);
     enqueueOp(op);
-    return flushQueue();
+    return serverSynced ? flushQueue() : Promise.resolve(false);
   }
 
   function hasPendingTurnOp(convId, turnId) {
@@ -452,7 +527,6 @@ export function createStore(config = {}) {
   }
 
   function mergeRemoteAndLocal(rawRemoteConvs, remoteActiveId) {
-    // Should-fix #1：先过滤尚未完成发送的本地删除/清空墓碑，防止并发 GET 让已删对话或轮次复活
     const remoteConvs = filterRemoteByPendingTombstones(rawRemoteConvs);
     const remoteById = new Map(remoteConvs.map((c) => [c.id, c]));
     const unsyncedTurnsToUpload = [];
@@ -501,6 +575,25 @@ export function createStore(config = {}) {
     return unsyncedTurnsToUpload;
   }
 
+  function applyRemoteSnapshot(data, { keepActive = false } = {}) {
+    if (data.ip) clientIp = String(data.ip);
+    const remoteConvs = sanitizeLoadedConversations(data.conversations, { allowPending: true, gitUrlTemplate, synced: true });
+    const targetActive = keepActive ? (state.activeId || data.active_id) : data.active_id;
+    const toUpload = mergeRemoteAndLocal(remoteConvs, targetActive);
+    for (const { conv, turn } of toUpload) {
+      enqueueOp({
+        key: `turn:${conv.id}:${turn.id}`,
+        convId: conv.id,
+        turnId: turn.id,
+        method: 'PUT',
+        url: `${historyUrl}/turn`,
+        body: { conversation: convMeta(conv), turn: stripInternalTurn(turn), active_id: state.activeId },
+      });
+    }
+    saveLocal();
+    if (toUpload.length || pendingQueue.length) void flushQueue();
+  }
+
   function queueTurnUpload(c, t, { retry = false } = {}) {
     if (!serverSynced || t.status === 'pending') return Promise.resolve(false);
     return syncOp({
@@ -535,6 +628,7 @@ export function createStore(config = {}) {
 
     dispose() {
       clearRetryTimer();
+      clearRecoverTimer();
       if (typeof globalThis.window?.removeEventListener === 'function') {
         globalThis.window.removeEventListener('online', onWindowOnline);
       }
@@ -554,27 +648,44 @@ export function createStore(config = {}) {
         if (!data || typeof data !== 'object' || !Array.isArray(data.conversations)) return false;
         serverSynced = true;
         serverDowngraded = false;
-        clientIp = String(data.ip || '');
-        const remoteConvs = sanitizeLoadedConversations(data.conversations, { allowPending: true, gitUrlTemplate, synced: true });
-        const toUpload = mergeRemoteAndLocal(remoteConvs, data.active_id);
-
-        for (const { conv, turn } of toUpload) {
-          enqueueOp({
-            key: `turn:${conv.id}:${turn.id}`,
-            convId: conv.id,
-            turnId: turn.id,
-            method: 'PUT',
-            url: `${historyUrl}/turn`,
-            body: { conversation: convMeta(conv), turn: stripInternalTurn(turn), active_id: state.activeId },
-          });
-        }
-        saveLocal();
-        void flushQueue();
+        recoverAttempts = 0;
+        clearRecoverTimer();
+        applyRemoteSnapshot(data, { keepActive: false });
         if (!api.active) api.newConversation();
         return true;
       } catch {
         return false;
       }
+    },
+
+    tryRecoverRemote() {
+      if (serverSynced || !serverHistoryAllowed) return Promise.resolve(serverSynced);
+      if (activeRecover) return activeRecover;
+      activeRecover = (async () => {
+        try {
+          const res = await fetchWithTimeout(historyUrl, {
+            method: 'GET',
+            headers: { Accept: 'application/json' },
+            credentials: 'same-origin',
+            cache: 'no-store',
+          }, refreshTimeoutMs);
+          if (!res.ok) return false;
+          const data = await res.json();
+          if (!data || !Array.isArray(data.conversations)) return false;
+          serverSynced = true;
+          serverDowngraded = false;
+          recoverAttempts = 0;
+          clearRecoverTimer();
+          applyRemoteSnapshot(data, { keepActive: true });
+          notifyStatus();
+          return true;
+        } catch {
+          return false;
+        } finally {
+          activeRecover = null;
+        }
+      })();
+      return activeRecover;
     },
 
     async refreshFromServer() {
@@ -594,10 +705,7 @@ export function createStore(config = {}) {
         if (!res.ok) return false;
         const data = await res.json();
         if (!data || !Array.isArray(data.conversations)) return false;
-        if (data.ip) clientIp = String(data.ip);
-        const keepActive = state.activeId;
-        const remoteConvs = sanitizeLoadedConversations(data.conversations, { allowPending: true, gitUrlTemplate, synced: true });
-        mergeRemoteAndLocal(remoteConvs, keepActive || data.active_id);
+        applyRemoteSnapshot(data, { keepActive: true });
         return true;
       } catch {
         return false;
@@ -651,9 +759,7 @@ export function createStore(config = {}) {
           return true;
         }
         if (Array.isArray(data.conversations)) {
-          const keepActive = state.activeId;
-          const remoteConvs = sanitizeLoadedConversations(data.conversations, { allowPending: true, gitUrlTemplate, synced: true });
-          mergeRemoteAndLocal(remoteConvs, keepActive || data.active_id);
+          applyRemoteSnapshot(data, { keepActive: true });
           return true;
         }
         if (data.turn === null) {
@@ -727,7 +833,7 @@ export function createStore(config = {}) {
       saveQueue();
       if (deadQueue.length !== hadDead) { saveDeadQueue(); notifyStatus(); }
       saveLocal();
-      if (serverSynced) {
+      if (serverSynced || serverDowngraded) {
         syncOp({ key: `del_conv:${id}`, convId: id, method: 'DELETE', url: `${historyUrl}?id=${encodeURIComponent(id)}` });
       }
     },
@@ -744,7 +850,7 @@ export function createStore(config = {}) {
       if (ls) { try { ls.removeItem(LS_KEY); ls.removeItem(SYNC_QUEUE_KEY); ls.removeItem(SYNC_DEAD_KEY); } catch { /* 忽略 */ } }
       if (ss) { try { ss.removeItem(LEGACY_SS_KEY); ss.removeItem(SYNC_QUEUE_KEY); ss.removeItem(SYNC_DEAD_KEY); } catch { /* 忽略 */ } }
       if (hadDead) notifyStatus();
-      if (serverSynced) {
+      if (serverSynced || serverDowngraded) {
         return syncOp({ key: 'clear_all', method: 'DELETE', url: historyUrl });
       }
       return Promise.resolve(true);
@@ -794,8 +900,7 @@ export function createStore(config = {}) {
       saveQueue();
       if (deadQueue.length !== hadDead) { saveDeadQueue(); notifyStatus(); }
       saveLocal();
-      // Should-fix #4：服务端 /api/ask 可能已独立落盘该轮次，不再检查本地 c._synced，一律发送幂等 DELETE
-      if (serverSynced) {
+      if (serverSynced || serverDowngraded) {
         syncOp({
           key: `del_turn:${convId}:${turnId}`,
           convId,

@@ -125,6 +125,15 @@ test('server.mjs HTTP 集成：可信 IP、拒绝客户端 pending、多标签�
     });
     assert.equal(rOtherIp.status, 200);
 
+    // 恢复等待期间删除侧栏另一会话 c-tab-b，持续轮询超过 2 秒后确认已删会话不会重新出现
+    await fetch(`${base}/api/history?id=c-tab-b`, {
+      method: 'DELETE',
+      headers: { 'X-Real-IP': '10.24.8.10' },
+    });
+    await sleep(2100);
+    const jAfterDelWhilePolling = await (await fetch(`${base}/api/history`, { headers: { 'X-Real-IP': '10.24.8.10' } })).json();
+    assert.equal(jAfterDelWhilePolling.conversations.some((c) => c.id === 'c-tab-b'), false);
+
     // 调用 cancel 后，挂起的 /api/ask 连接应在毫秒级内收到 499 响应结束，不再悬空挂起
     const tCancel0 = Date.now();
     const jCancel = await (await fetch(`${base}/api/history/cancel`, {
