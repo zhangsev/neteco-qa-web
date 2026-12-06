@@ -15,30 +15,41 @@
 2. **落盘路径、权限与原子写入**
    - 存储目录：`<DATA_DIR>/history/`（例如 `/opt/agent-workspace/data/neteco-qa/history/`），目录权限 `0700`。
    - 每个 IP 独立一个 JSON 文件：`<DATA_DIR>/history/<safe_ip>.json`，文件权限强制 `0600`。
-   - 进程内按 IP 加互斥锁（`threading.Lock` 或 `asyncio.Lock`），写入时先写同目录临时文件 `<safe_ip>.json.tmp.<pid>.<tid>`，设置 `0600`、`flush() + os.fsync()` 后调用 `os.replace()` 原子替换，防止断电或并发读写损坏 JSON。
+   - 进程内按 IP 加互斥锁（`threading.Lock` 或 `asyncio.Lock`），写入时先写同目录临时文件 `<safe_ip>.json.tmp.<pid>...`，设置 `0600`、`flush() + os.fsync()` 后调用 `os.replace()` 原子替换，防止断电或并发读写损坏 JSON。
 
-3. **增量接口与状态单调性（防多标签页互相覆盖、防旧状态回退）**
-   - 不提供整包覆盖写接口，仅提供单轮次增量更新 `PUT /api/history/turn`、激活会话切换 `PUT /api/history/active` 及细粒度 `DELETE`。
+3. **增量接口、`pending` 独占写入与状态单调性**
+   - 不提供整包覆盖写接口，仅提供单轮次增量更新 `PUT /api/history/turn`、激活会话切换 `PUT /api/history/active` 及细粒度 `DELETE`；`GET /api/history?turn=<turn_id>` 支持单轮轻量轮询。
+   - **`pending` 状态由 `/api/ask` 独占写入**：客户端调用 `PUT /api/history/turn` 若传入 `status == "pending"`，服务端一律忽略（返回 `{"ok": true, "applied": false}`），防止重试被 `429` 拦截时写入无人执行的假 `pending` 轮次。
    - **状态单调保护规则**：
      - 若已存在轮次为 `status == "done"`，拒绝任何 `status != "done"`（如迟到的 `pending`、网络重试、或完成瞬间的 `cancel`）覆盖，直接保留原 `done` 结果。
-     - 若已存在轮次为 `status == "error"`，除非请求体显式携带 `"retry": true`，否则拒绝将其回退为 `"pending"`。
+     - 若已存在轮次为 `status == "error"`，仅当 `/api/ask` 收到显式 `"retry": true` 时才允许将其转为 `"pending"`。
    - 每个 IP 最多保留最近活跃的 **30 条**会话（按 `updatedAt` 降序截断）。
 
 4. **每 IP 单并发与子进程组生命周期管理**
-   - **每 IP 并发上限 = 1**：同一客户端 IP 若已有在途 `CodeAgentCLI` 子进程，`POST /api/ask` 立即返回 `HTTP 429`：
+   - **每 IP 并发上限 = 1**：同一客户端 IP 若已有在途 `CodeAgentCLI` 子进程，`POST /api/ask` 立即返回 `HTTP 429`，并附带当前正在执行的 `conversation_id` 与 `turn_id`：
      ```json
-     {"error": {"code": "BUSY_SAME_IP", "message": "你有一个问题仍在处理中，请等待完成或先停止。"}}
+     {
+       "error": {
+         "code": "BUSY_SAME_IP",
+         "message": "你有一个问题仍在处理中，请等待完成或先停止。",
+         "conversation_id": "c...",
+         "turn_id": "t..."
+       }
+     }
      ```
-     （前端收到 `429 BUSY_SAME_IP` 后会自动拉取 `/api/history`，切换到该在途对话并恢复等待计时。）
+     前端收到后会自动按该 `turn_id` 切回正在运行的对话恢复等待。
    - **独立进程组启动**：启动 `CodeAgentCLI` 时必须传 `start_new_session=True`（等价于 `os.setsid`），使 CLI 及其派生的所有子进程位于独立进程组中。
-   - **F5 刷新不断任务**：当 `nginx` 开启 `proxy_ignore_client_abort on` 或浏览器断开连接导致写响应抛出 `BrokenPipeError` / `ConnectionResetError` 时，`ask_server.py` **不要杀死 CLI 子进程**，而是等 CLI 正常跑完（或超时），将 `answer` 与 `sources` 写入 `<safe_ip>.json`（`status: "done"`），忽略 socket 写入异常即可。
-   - **显式停止（`/api/history/cancel`）**：收到 `POST /api/history/cancel`（`{"turn_id": "..."}`）时，校验该 `ip` 当前运行的 `turn_id` 匹配后，调用 `os.killpg(proc.pid, signal.SIGTERM)` 终止整个子进程组（等待 3 秒未退出则补发 `SIGKILL`），并在状态单调保护下将该轮标记为 `status: "error"`（`kind: "aborted"`, `code: "ABORTED"`, `message: "已停止本次请求。"`）。
+   - **超时与异常兜底落盘**：
+     - `proc.communicate(timeout=300)` 抛出 `subprocess.TimeoutExpired` 时，必须捕获并执行 `os.killpg` 杀掉整个进程组，同时将轮次落盘为 `status: "error"`（`code: "AGENT_TIMEOUT"`, `status: 504`）。
+     - CLI 非 0 退出、输出解析失败或抛出未预期异常时，也必须在 `except` 中将轮次落盘为 `status: "error"`（`code: "AGENT_FAILED"`），严禁让轮次永久卡在 `pending`。
+   - **F5 刷新不断任务**：当客户端断开连接导致写响应抛出 `BrokenPipeError` / `ConnectionResetError` 时，`ask_server.py` **不要杀死 CLI 子进程**，等 CLI 正常跑完（或超时）将终态写入 `<safe_ip>.json`，忽略 socket 写入异常即可。
+   - **显式停止与槽位释放顺序（关键）**：收到 `POST /api/history/cancel` 时，设置 `slot["aborted"] = True`、调用 `os.killpg` 终止进程组并将轮次落盘为 `aborted`，但**不要在 `cancel_running` 中提前释放 IP 并发槽位**；统一由 `/api/ask` 工作线程在 `finally` 中调用 `release_ip_slot`，确保工作线程苏醒时 `is_aborted()` 恒为 `True`（不会把被杀进程的残余输出误写回历史），且在旧进程彻底退出前不会放入新请求。
 
 5. **启动孤儿任务清理与 30 天过期清理**
-   - **启动清理**：`ask_server.py` 启动对外监听前，扫描 `<DATA_DIR>/history/*.json`，将所有残留 `status == "pending"` 的轮次统一改为 `status = "error"`，错误信息设为 `"服务重启，请求中断"`（`code = "SERVER_RESTART"`），避免前端恢复轮询后空等 330 秒。
-   - **留存周期清理**：读取环境变量 `HISTORY_RETENTION_DAYS`（默认 `30`），服务启动时及后台每 24 小时扫描一次：
+   - **启动清理**：`ask_server.py` 启动对外监听前，扫描 `<DATA_DIR>/history/*.json`，将所有残留 `status == "pending"` 的轮次统一改为 `status = "error"`，错误信息设为 `"服务重启，请求中断"`（`code = "SERVER_RESTART"`）。
+   - **留存周期清理**：读取环境变量 `HISTORY_RETENTION_DAYS`（默认 `30`），在服务启动时立即执行一次，并在后续处理 `GET /api/history` 时按至多每小时一次的节流频率扫描：
      - 若文件最后修改时间超过 `HISTORY_RETENTION_DAYS` 天，直接删除该 `<safe_ip>.json`；
-     - 读写单个 IP 文件时，一并剔除 `updatedAt` 距今超过 `HISTORY_RETENTION_DAYS` 天的陈旧会话。
+     - 每次写入单个 IP 文件时，一并剔除 `updatedAt` 距今超过 `HISTORY_RETENTION_DAYS` 天的陈旧会话。
 
 ---
 
@@ -46,19 +57,19 @@
 
 | 方法与路径 | 请求体 / Query | 成功响应（HTTP 200） | 说明 |
 | --- | --- | --- | --- |
-| `GET /api/history` | 无 | `{"ip": "10.x.x.x", "active_id": "c...", "conversations": [...]}` | 前端启动探测（3s 超时）与轮询恢复 |
-| `PUT /api/history/turn` | `{"conversation": {id, title, createdAt, updatedAt}, "turn": {...}, "active_id": "c...", "retry": false}` | `{"ok": true, "applied": true, "turn": {...}}` | 新增或增量更新单个轮次（遵守状态单调性） |
+| `GET /api/history` | 可选 `?turn=<turn_id>` | 全量：`{"ip": "...", "active_id": "...", "conversations": [...]}`；单轮：`{"ip": "...", "conversation_id": "...", "turn": {...}}` | 前端启动探测（3s 超时）与单轮轻量恢复轮询 |
+| `PUT /api/history/turn` | `{"conversation": {id, title, createdAt, updatedAt}, "turn": {...}, "active_id": "c...", "retry": false}` | `{"ok": true, "applied": true, "turn": {...}}` | 增量同步终态轮次（传入 `pending` 一律忽略） |
 | `PUT /api/history/active` | `{"active_id": "c..."}` | `{"ok": true}` | 记录当前选中的会话 ID |
 | `DELETE /api/history/turn` | `?conv=<conv_id>&turn=<turn_id>` | `{"ok": true}` | 删除单轮问答 |
 | `DELETE /api/history` | 可选 `?id=<conv_id>` | `{"ok": true}` | 传 `id` 删单条会话；不传清空该 IP 全部记录 |
 | `POST /api/history/cancel` | `{"turn_id": "t..."}` | `{"ok": true, "cancelled": true}` | 按进程组终止该 IP 正在执行的对应 CLI 任务 |
-| `POST /api/ask` | 原有 `question` + 可选 `conversation_id`, `turn_id`, `raw_question`, `context`, `scope`, `retry` | 原有 `{"request_id", "answer", "sources", ...}`；同 IP 冲突返 `429 BUSY_SAME_IP` | 开始时落盘 `pending`，结束落盘 `done` / `error` |
+| `POST /api/ask` | 原有 `question` + 可选 `conversation_id`, `turn_id`, `raw_question`, `context`, `scope`, `retry` | 原有 `{"request_id", "answer", "sources", ...}`；同 IP 冲突返 `429 BUSY_SAME_IP`（含在途 `turn_id`） | 独占写入 `pending`，结束或异常时必落盘 `done` / `error` |
 
 ---
 
 ## 3. 参考实现模块（Python 标准库，零第三方依赖）
 
-可将下方代码保存为与 `ask_server.py` 同目录的 `history_store.py`，并在 `ask_server.py` 中直接调用（兼容 `http.server.ThreadingHTTPServer`、`FastAPI/Uvicorn` 或 `aiohttp`）：
+可将下方代码保存为与 `ask_server.py` 同目录的 `history_store.py`，并在 `ask_server.py` 中直接调用：
 
 ```python
 # -*- coding: utf-8 -*-
@@ -99,7 +110,6 @@ def resolve_client_ip(peer_ip: str, headers: Dict[str, str], trust_loopback_prox
     """S1：仅当直接连接的 TCP 对端为本机回环时才读取 X-Real-IP；永不读取 X-Forwarded-For。"""
     sock_ip = normalize_ip(peer_ip) or "127.0.0.1"
     if trust_loopback_proxy and sock_ip in LOOPBACK_IPS:
-        # 兼容大小写不敏感 header 读取
         x_real_ip = headers.get("X-Real-IP") or headers.get("x-real-ip") or ""
         real_ip = normalize_ip(x_real_ip)
         if real_ip:
@@ -125,6 +135,25 @@ def can_transition_turn(existing: Optional[Dict[str, Any]], incoming: Dict[str, 
     return True
 
 
+def kill_process_group(proc: Optional[subprocess.Popen], grace_sec: float = 3.0) -> None:
+    """安全终止 start_new_session=True 启动的整个子进程组。"""
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        pgid = os.getpgid(proc.pid)
+        os.killpg(pgid, signal.SIGTERM)
+        try:
+            proc.wait(timeout=grace_sec)
+        except subprocess.TimeoutExpired:
+            os.killpg(pgid, signal.SIGKILL)
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+    except ProcessLookupError:
+        pass
+
+
 class IpHistoryManager:
     def __init__(self, data_dir: str, retention_days: int = DEFAULT_RETENTION_DAYS) -> None:
         self.history_dir = Path(data_dir) / "history"
@@ -136,12 +165,12 @@ class IpHistoryManager:
         self.retention_ms = max(1, retention_days) * 86400 * 1000
         self._guard = threading.Lock()
         self._ip_locks: Dict[str, threading.Lock] = {}
-        # ip -> {"conv_id": str, "turn_id": str, "proc": subprocess.Popen, "aborted": bool}
+        # ip -> {"conv_id": str, "turn_id": str, "proc": Optional[subprocess.Popen], "aborted": bool}
         self._running: Dict[str, Dict[str, Any]] = {}
         self._last_cleanup = 0.0
 
         self.recover_orphan_pending_on_startup()
-        self.cleanup_expired_files()
+        self.cleanup_expired_files(force=True)
 
     def _lock_for(self, ip: str) -> threading.Lock:
         with self._guard:
@@ -217,9 +246,9 @@ class IpHistoryManager:
             if changed:
                 self._write_unlocked(path, rec)
 
-    def cleanup_expired_files(self) -> None:
+    def cleanup_expired_files(self, force: bool = False) -> None:
         now = time.time()
-        if now - self._last_cleanup < 3600:
+        if not force and now - self._last_cleanup < 3600:
             return
         self._last_cleanup = now
         cutoff_sec = now - (self.retention_ms / 1000.0)
@@ -236,6 +265,16 @@ class IpHistoryManager:
             rec = self._read_unlocked(self._path_for(ip))
             return {"ip": ip, "active_id": rec["active_id"], "conversations": rec["conversations"]}
 
+    def get_turn(self, ip: str, turn_id: str) -> Dict[str, Any]:
+        """支持 GET /api/history?turn=<id> 单轮轻量状态查询。"""
+        with self._lock_for(ip):
+            rec = self._read_unlocked(self._path_for(ip))
+            for conv in rec["conversations"]:
+                for turn in conv.get("turns", []):
+                    if turn.get("id") == turn_id:
+                        return {"ip": ip, "conversation_id": conv.get("id"), "turn": turn}
+            return {"ip": ip, "conversation_id": None, "turn": None}
+
     def upsert_turn(
         self,
         ip: str,
@@ -243,11 +282,17 @@ class IpHistoryManager:
         incoming_turn: Dict[str, Any],
         active_id: Optional[str] = None,
         retry: bool = False,
+        allow_pending_write: bool = False,
     ) -> Tuple[bool, Optional[Dict[str, Any]]]:
         cid = str(conv_meta.get("id") or "").strip()
         tid = str(incoming_turn.get("id") or "").strip()
         if not cid or not tid:
             return False, None
+        # B2：客户端 PUT /api/history/turn 严禁写入 pending，仅允许 /api/ask 传 allow_pending_write=True
+        if incoming_turn.get("status") == "pending" and not allow_pending_write:
+            existing_info = self.get_turn(ip, tid)
+            return False, existing_info.get("turn")
+
         now_ms = int(time.time() * 1000)
         with self._lock_for(ip):
             path = self._path_for(ip)
@@ -326,18 +371,20 @@ class IpHistoryManager:
             self._write_unlocked(path, rec)
 
     # ---------- S3：每 IP 并发 1 与进程组管理 ----------
-    def try_acquire_ip_slot(self, ip: str, conv_id: str, turn_id: str) -> bool:
+    def try_acquire_ip_slot(self, ip: str, conv_id: str, turn_id: str) -> Tuple[bool, Optional[Dict[str, str]]]:
+        """尝试占用该 IP 的唯一运行槽位；失败时返回当前在途的 conv_id 与 turn_id。"""
         with self._guard:
-            if ip in self._running:
-                return False
+            cur = self._running.get(ip)
+            if cur is not None:
+                return False, {"conversation_id": cur.get("conv_id") or "", "turn_id": cur.get("turn_id") or ""}
             self._running[ip] = {"conv_id": conv_id, "turn_id": turn_id, "proc": None, "aborted": False}
-            return True
+            return True, None
 
-    def attach_process(self, ip: str, proc: subprocess.Popen) -> bool:
+    def attach_process(self, ip: str, turn_id: str, proc: subprocess.Popen) -> bool:
         """绑定 start_new_session=True 启动的 Popen；若绑定前已被用户取消则返回 False。"""
         with self._guard:
             slot = self._running.get(ip)
-            if not slot:
+            if not slot or slot["turn_id"] != turn_id:
                 return False
             slot["proc"] = proc
             return not slot["aborted"]
@@ -345,15 +392,17 @@ class IpHistoryManager:
     def is_aborted(self, ip: str, turn_id: str) -> bool:
         with self._guard:
             slot = self._running.get(ip)
-            return bool(slot and (not turn_id or slot["turn_id"] == turn_id) and slot["aborted"])
+            return bool(slot and slot["turn_id"] == turn_id and slot["aborted"])
 
     def release_ip_slot(self, ip: str, turn_id: str) -> None:
+        """仅由 /api/ask 请求工作线程在 finally 中调用。"""
         with self._guard:
             slot = self._running.get(ip)
-            if slot and (not turn_id or slot["turn_id"] == turn_id):
+            if slot and slot["turn_id"] == turn_id:
                 self._running.pop(ip, None)
 
     def cancel_running(self, ip: str, turn_id: str) -> bool:
+        """标记 aborted、终止子进程组并落盘 aborted 状态；槽位留给 /api/ask 线程 finally 统一释放。"""
         with self._guard:
             slot = self._running.get(ip)
             if not slot or (turn_id and slot["turn_id"] != turn_id):
@@ -363,16 +412,7 @@ class IpHistoryManager:
             conv_id = slot.get("conv_id") or ""
             target_turn_id = slot.get("turn_id") or turn_id
 
-        if proc is not None and proc.poll() is None:
-            try:
-                pgid = os.getpgid(proc.pid)
-                os.killpg(pgid, signal.SIGTERM)
-                try:
-                    proc.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    os.killpg(pgid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+        kill_process_group(proc)
 
         if conv_id and target_turn_id:
             self.upsert_turn(
@@ -390,13 +430,20 @@ class IpHistoryManager:
                     },
                 },
             )
-        self.release_ip_slot(ip, target_turn_id)
         return True
 ```
 
-### `/api/ask` 接入要点示例
+### `/api/ask` 接入完整示例（含超时、CLI 报错与取消兜底）
 
 ```python
+def safe_send_json(status_code: int, payload: Dict[str, Any]) -> None:
+    """客户端若已按 F5 刷新断开，忽略 BrokenPipeError，结果已安全落盘到 <safe_ip>.json。"""
+    try:
+        send_json(status_code, payload)
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+
+
 # 1. 解析真实客户端 IP
 client_ip = resolve_client_ip(self.client_address[0], self.headers, trust_loopback_proxy=True)
 
@@ -404,13 +451,20 @@ conv_id = str(body.get("conversation_id") or "")
 turn_id = str(body.get("turn_id") or "")
 track_id = turn_id or f"anon-{int(time.time() * 1000)}"
 
-# 2. 每 IP 并发 = 1 检查
-if not history_mgr.try_acquire_ip_slot(client_ip, conv_id, track_id):
-    return send_json(429, {
-        "error": {"code": "BUSY_SAME_IP", "message": "你有一个问题仍在处理中，请等待完成或先停止。"}
+# 2. 每 IP 并发 = 1 检查（冲突时返回当前在途 conversation_id 与 turn_id）
+acquired, running_info = history_mgr.try_acquire_ip_slot(client_ip, conv_id, track_id)
+if not acquired:
+    return safe_send_json(429, {
+        "error": {
+            "code": "BUSY_SAME_IP",
+            "message": "你有一个问题仍在处理中，请等待完成或先停止。",
+            "conversation_id": (running_info or {}).get("conversation_id", ""),
+            "turn_id": (running_info or {}).get("turn_id", ""),
+        }
     })
 
 started_ms = int(time.time() * 1000)
+proc: Optional[subprocess.Popen] = None
 try:
     if conv_id and turn_id:
         history_mgr.upsert_turn(
@@ -427,6 +481,7 @@ try:
             },
             active_id=conv_id,
             retry=bool(body.get("retry")),
+            allow_pending_write=True,
         )
 
     # 3. 务必使用 start_new_session=True 启动独立进程组
@@ -437,15 +492,38 @@ try:
         text=True,
         start_new_session=True,
     )
-    if not history_mgr.attach_process(client_ip, proc):
-        # 刚启动即已被 cancel
-        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-        return
+    if not history_mgr.attach_process(client_ip, track_id, proc):
+        kill_process_group(proc)
+        return safe_send_json(499, {"error": {"code": "ABORTED", "message": "已停止本次请求。"}})
 
-    stdout, stderr = proc.communicate(timeout=300)
-    # ... 解析 CLI 输出得到 result_payload ...
+    try:
+        stdout, stderr = proc.communicate(timeout=300)
+    except subprocess.TimeoutExpired:
+        kill_process_group(proc)
+        err_msg = "问答服务处理超时，可以精简问题后重试。"
+        if conv_id and turn_id and not history_mgr.is_aborted(client_ip, track_id):
+            history_mgr.upsert_turn(
+                client_ip,
+                {"id": conv_id, "updatedAt": int(time.time() * 1000)},
+                {
+                    "id": turn_id,
+                    "status": "error",
+                    "error": {"kind": "timeout", "status": 504, "code": "AGENT_TIMEOUT", "message": err_msg, "requestId": request_id},
+                },
+            )
+        return safe_send_json(504, {"request_id": request_id, "error": {"code": "AGENT_TIMEOUT", "message": err_msg}})
 
-    if conv_id and turn_id and not history_mgr.is_aborted(client_ip, turn_id):
+    # 若执行期间已被用户点击「停止」，直接返回取消，避免残余输出覆盖 aborted 状态
+    if history_mgr.is_aborted(client_ip, track_id):
+        return safe_send_json(499, {"error": {"code": "ABORTED", "message": "已停止本次请求。"}})
+
+    if proc.returncode != 0:
+        raise RuntimeError(f"CLI exited with code {proc.returncode}")
+
+    # ... 解析 stdout 得到 result_payload（含 answer、sources、session_id 等）...
+    result_payload = parse_cli_output(stdout, request_id=request_id)
+
+    if conv_id and turn_id:
         history_mgr.upsert_turn(
             client_ip,
             {"id": conv_id, "updatedAt": int(time.time() * 1000)},
@@ -454,18 +532,30 @@ try:
                 "status": "done",
                 "answer": result_payload["answer"],
                 "sources": result_payload.get("sources"),
-                "requestId": result_payload.get("request_id", ""),
+                "requestId": result_payload.get("request_id", request_id),
                 "sessionId": result_payload.get("session_id", ""),
                 "durationMs": int(time.time() * 1000) - started_ms,
             },
         )
+    safe_send_json(200, result_payload)
 
-    # 4. 客户端若已按 F5 刷新断开，忽略 BrokenPipeError，结果已安全落盘到 <safe_ip>.json
-    try:
-        send_json(200, result_payload)
-    except (BrokenPipeError, ConnectionResetError):
-        pass
+except Exception:
+    kill_process_group(proc)
+    if not history_mgr.is_aborted(client_ip, track_id):
+        err_msg = "问答服务执行异常，请稍后重试。"
+        if conv_id and turn_id:
+            history_mgr.upsert_turn(
+                client_ip,
+                {"id": conv_id, "updatedAt": int(time.time() * 1000)},
+                {
+                    "id": turn_id,
+                    "status": "error",
+                    "error": {"kind": "http", "status": 500, "code": "AGENT_FAILED", "message": err_msg, "requestId": request_id},
+                },
+            )
+        safe_send_json(500, {"request_id": request_id, "error": {"code": "AGENT_FAILED", "message": err_msg}})
 finally:
+    # 唯一释放 IP 槽位的出口
     history_mgr.release_ip_slot(client_ip, track_id)
 ```
 
@@ -527,11 +617,11 @@ finally:
    ```
 3. **多标签页并发增量更新不丢数据**
    - 分别以 `conversation.id = "c-tab-a"` 与 `"c-tab-b"` 调用 `PUT /api/history/turn`，再 `GET /api/history`，确认两条会话同时存在。
-4. **状态单调保护验证（`done` 不可被覆盖）**
-   - 对上面已处于 `status: "done"` 的 `t-1` 发送 `{"conversation":{"id":"c-test"},"turn":{"id":"t-1","status":"pending"}}`，确认响应 `"applied": false` 且 `GET /api/history` 中 `t-1` 仍为 `"done"`。
-5. **按 F5 刷新不断任务验证**
-   - 在浏览器发起一个耗时问题，等待 3 秒后按 `F5` 刷新页面：确认后台 `CodeAgentCLI` 进程仍在运行，页面自动恢复等待计时并在完成后渲染出完整回答与引用出处。
+4. **`pending` 独占与 `done` 状态单调保护验证**
+   - 调用 `PUT /api/history/turn` 写入 `{"conversation":{"id":"c-test"},"turn":{"id":"t-fake","status":"pending"}}`，确认返回 `"applied": false` 且未生成假 `pending` 轮次；对已 `"done"` 的 `t-1` 发送 `status: "error"`，确认仍保持 `"done"`。
+5. **按 F5 刷新不断任务与单轮轻量查询验证**
+   - 在浏览器发起耗时问题，等待 3 秒后按 `F5` 刷新页面：确认后台 `CodeAgentCLI` 进程仍在运行，前端通过 `GET /api/history?turn=<id>` 轮询恢复等待并在完成后渲染出完整回答与引用出处。
 6. **每 IP 单并发限流（`429 BUSY_SAME_IP`）验证**
-   - 在同一台 PC 打开第二个标签页，趁第一个标签页问题仍在执行时提交新问题：确认接口返回 `429 BUSY_SAME_IP`，且第二个标签页自动切换到正在执行的对话恢复等待。
+   - 在同一台 PC 打开第二个标签页（或在另一会话点击「重试」），趁第一个标签页问题仍在执行时提交：确认接口返回 `429 BUSY_SAME_IP`（附带第一个任务的 `turn_id`），且页面准确切回第一个正在执行的任务恢复等待。
 7. **点「停止」按钮回收进程组验证**
    - 发起耗时问题后点击页面「停止」按钮：在服务器上执行 `ps -ef | grep -i codeagent` 确认对应 CLI 及其子进程已在 3 秒内全部退出，无残留进程。

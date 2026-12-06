@@ -1,7 +1,7 @@
 import { buildCarryContext, composeQuestion, createAskClient, formatLocation, isCodeSource, isSafeUrl } from './api.js';
 import { MOCK_COMMANDS } from './mock.js';
 import { highlightSnippet, renderMarkdown } from './markdown.js';
-import { createRemotePoller, createStore } from './store.js';
+import { createRemotePoller, createStore, isServerHistoryEnabled } from './store.js';
 
 const config = window.NETECO_QA_CONFIG || {};
 const client = createAskClient(config);
@@ -23,7 +23,7 @@ const els = {
 };
 
 let inflight = null; // 统一结构：{ convId, turnId, ctrl?, remotePoll?, poller?, abortRemote? }
-let initializingRemote = client.mode === 'real' && config.serverHistory !== false;
+let initializingRemote = isServerHistoryEnabled({ ...config, mode: client.mode });
 let activeScope = null; // { label, hint } | null
 const mdCache = new Map();
 
@@ -411,7 +411,10 @@ function updateStorageStatusUI() {
       els.ipBadge.hidden = false;
       els.ipBadge.textContent = store.clientIp ? `终端 IP：${store.clientIp}` : '服务端同步已开启';
     }
-    if (store.syncError) {
+    if (store.syncDeadCount > 0) {
+      els.storageNote.textContent = '部分较大记录无法同步到服务端，已仅保存在本机。';
+      els.storageNote.classList.add('sync-warn');
+    } else if (store.syncError) {
       els.storageNote.textContent = '服务端同步失败，记录暂存本机（网络恢复后自动重传）。';
       els.storageNote.classList.add('sync-warn');
     } else {
@@ -467,6 +470,7 @@ async function runTurn(convId, turnId, { retry = false } = {}) {
   const t = conv && conv.turns.find((x) => x.id === turnId);
   if (!t) return;
   const isRetry = retry || t.status === 'error';
+  const prevError = t.error ? { ...t.error } : null;
   const ctrl = new AbortController();
   inflight = { convId, turnId, ctrl };
   store.updateTurn(convId, turnId, { status: 'pending', error: null, startedAt: Date.now() }, { retry: isRetry });
@@ -488,20 +492,37 @@ async function runTurn(convId, turnId, { retry = false } = {}) {
       durationMs: res.durationMs ?? (Date.now() - t.startedAt),
     });
   } catch (e) {
-    // S3：同一固定 IP 已有后台任务在运行时，自动拉取服务端状态并切入恢复轮询
+    // S3 & B2：同一固定 IP 已有后台任务在运行时，恢复/清理当前尝试，并按服务端返回的在途 turn_id 精确接管等待
     if (e.status === 429 && e.code === 'BUSY_SAME_IP' && store.serverSynced) {
-      if (!isRetry) store.removeTurn(convId, turnId);
+      if (isRetry) {
+        store.updateTurn(convId, turnId, {
+          status: 'error',
+          error: prevError || {
+            kind: 'http',
+            message: e.message,
+            status: 429,
+            code: 'BUSY_SAME_IP',
+            requestId: e.requestId || '',
+            sessionId: '',
+            clientRequestId: e.clientRequestId || '',
+          },
+        });
+      } else {
+        store.removeTurn(convId, turnId);
+        restoreComposerIfEmpty(t);
+      }
       await store.refreshFromServer();
-      const pending = store.findPendingTurn();
+      const pending = store.findPendingTurn(e.activeTurnId || '');
       if (pending) {
         switchedToExistingPending = true;
         releaseInflight();
-        restoreComposerIfEmpty(t);
         store.setActive(pending.conv.id);
         toast('你有一个问题仍在处理中，已自动切换并恢复等待。');
         resumeRemotePolling(pending.conv.id, pending.turn.id);
         return;
       }
+      toast(e.message || '上一个问题仍在处理中或刚结束，请稍后重试。');
+      return;
     }
     store.updateTurn(convId, turnId, {
       status: 'error',

@@ -72,11 +72,21 @@ export function canTransitionTurn(existingTurn, incomingTurn, { retry = false } 
 
 export function createMockHistoryEngine() {
   const ipStore = new Map(); // ip -> { active_id, conversations: [] }
-  const runningByIp = new Map(); // ip -> { turnId, convId, timer }
+  const runningByIp = new Map(); // ip -> { turnId, convId, timer, onCancel }
 
   function getRecord(ip) {
     if (!ipStore.has(ip)) ipStore.set(ip, { active_id: null, conversations: [] });
     return ipStore.get(ip);
+  }
+
+  function getTurn(ip, turnId) {
+    if (!turnId) return null;
+    const rec = getRecord(ip);
+    for (const c of rec.conversations) {
+      const t = c.turns.find((x) => x.id === turnId);
+      if (t) return { conversation_id: c.id, turn: t };
+    }
+    return null;
   }
 
   function trimConversations(rec) {
@@ -89,8 +99,13 @@ export function createMockHistoryEngine() {
     }
   }
 
-  function upsertTurn(ip, convMeta, incomingTurn, { activeId, retry = false } = {}) {
+  function upsertTurn(ip, convMeta, incomingTurn, { activeId, retry = false, allowPendingWrite = false } = {}) {
     if (!convMeta?.id || !incomingTurn?.id) return { applied: false, turn: null };
+    // B2：客户端 PUT /api/history/turn 严禁写入 pending 状态，pending 只允许由 /api/ask 内部写入
+    if (incomingTurn.status === 'pending' && !allowPendingWrite) {
+      const found = getTurn(ip, incomingTurn.id);
+      return { applied: false, ignored_pending: true, turn: found ? found.turn : null };
+    }
     const rec = getRecord(ip);
     const now = Date.now();
     let conv = rec.conversations.find((c) => c.id === convMeta.id);
@@ -160,8 +175,12 @@ export function createMockHistoryEngine() {
     return runningByIp.has(ip);
   }
 
-  function registerRunning(ip, convId, turnId, timer) {
-    runningByIp.set(ip, { convId, turnId, timer });
+  function getRunning(ip) {
+    return runningByIp.get(ip) || null;
+  }
+
+  function registerRunning(ip, convId, turnId, timer, onCancel = null) {
+    runningByIp.set(ip, { convId, turnId, timer, onCancel });
   }
 
   function clearRunning(ip, turnId) {
@@ -174,21 +193,28 @@ export function createMockHistoryEngine() {
     if (!cur || (turnId && cur.turnId !== turnId)) return false;
     clearTimeout(cur.timer);
     runningByIp.delete(ip);
-    upsertTurn(ip, { id: cur.convId }, {
-      id: cur.turnId,
-      status: 'error',
-      error: { kind: 'aborted', message: '已停止本次请求。', status: 0, code: 'ABORTED', requestId: '' },
-    });
+    if (cur.convId) {
+      upsertTurn(ip, { id: cur.convId }, {
+        id: cur.turnId,
+        status: 'error',
+        error: { kind: 'aborted', message: '已停止本次请求。', status: 0, code: 'ABORTED', requestId: '' },
+      });
+    }
+    if (typeof cur.onCancel === 'function') {
+      try { cur.onCancel(); } catch { /* 忽略已关闭连接 */ }
+    }
     return true;
   }
 
   return {
     getRecord,
+    getTurn,
     upsertTurn,
     setActive,
     deleteConversation,
     deleteTurn,
     hasRunning,
+    getRunning,
     registerRunning,
     clearRunning,
     cancelRunning,
@@ -222,6 +248,12 @@ async function handleMockHistory(req, res, pathname) {
 
   if (pathname === '/api/history') {
     if (req.method === 'GET') {
+      const qTurnId = u.searchParams.get('turn');
+      if (qTurnId) {
+        const found = historyEngine.getTurn(ip, qTurnId);
+        return send(res, 200, { 'Content-Type': MIME['.json'], 'Cache-Control': 'no-store' },
+          JSON.stringify({ ip, conversation_id: found ? found.conversation_id : null, turn: found ? found.turn : null }));
+      }
       return send(res, 200, { 'Content-Type': MIME['.json'], 'Cache-Control': 'no-store' },
         JSON.stringify({ ip, active_id: rec.active_id, conversations: rec.conversations }));
     }
@@ -241,7 +273,8 @@ async function handleMockHistory(req, res, pathname) {
         return send(res, 400, { 'Content-Type': MIME['.json'] }, JSON.stringify({ error: 'MISSING_IDS' }));
       }
       const r = historyEngine.upsertTurn(ip, body.conversation, body.turn, { activeId: body.active_id, retry: Boolean(body.retry) });
-      return send(res, 200, { 'Content-Type': MIME['.json'], 'Cache-Control': 'no-store' }, JSON.stringify({ ok: true, applied: r.applied, turn: r.turn }));
+      return send(res, 200, { 'Content-Type': MIME['.json'], 'Cache-Control': 'no-store' },
+        JSON.stringify({ ok: true, applied: r.applied, ...(r.ignored_pending ? { ignored_pending: true } : {}), turn: r.turn }));
     }
     if (req.method === 'DELETE') {
       const convId = u.searchParams.get('conv') || '';
@@ -279,9 +312,15 @@ async function handleMockApi(req, res) {
   catch (e) { return send(res, e.status || 400, { 'Content-Type': 'application/json' }, JSON.stringify({ error: { code: 'BAD_JSON', message: '请求体不是合法 JSON' } })); }
 
   const ip = resolveClientIp(req, { trustProxy: TRUST_PROXY });
-  if (historyEngine.hasRunning(ip)) {
+  const running = historyEngine.getRunning(ip);
+  if (running) {
     return send(res, 429, { 'Content-Type': MIME['.json'], 'Cache-Control': 'no-store' }, JSON.stringify({
-      error: { code: 'BUSY_SAME_IP', message: '你有一个问题仍在处理中，请等待完成或先停止。' },
+      error: {
+        code: 'BUSY_SAME_IP',
+        message: '你有一个问题仍在处理中，请等待完成或先停止。',
+        conversation_id: running.convId || '',
+        turn_id: running.turnId || '',
+      },
     }));
   }
 
@@ -301,7 +340,7 @@ async function handleMockApi(req, res) {
         startedAt,
         error: null,
       },
-      { activeId: convId, retry: Boolean(body.retry) },
+      { activeId: convId, retry: Boolean(body.retry), allowPendingWrite: true },
     );
   }
 
@@ -309,6 +348,14 @@ async function handleMockApi(req, res) {
   let closed = false;
   res.on('close', () => { closed = true; });
   const trackId = turnId || `anon-${startedAt}`;
+  const finishAbortedResponse = () => {
+    if (!closed) {
+      closed = true;
+      send(res, 499, { 'Content-Type': MIME['.json'], 'Cache-Control': 'no-store' },
+        JSON.stringify({ error: { code: 'ABORTED', message: '已停止本次请求。' } }));
+      log(req, 499, `(mock-api aborted ip=${ip})`);
+    }
+  };
   const timer = setTimeout(() => {
     historyEngine.clearRunning(ip, trackId);
     if (MOCK_HISTORY && convId && turnId) {
@@ -338,7 +385,7 @@ async function handleMockApi(req, res) {
       log(req, r.status, `(mock-api ip=${ip})`);
     }
   }, r.delayMs);
-  if (r.status !== 400) historyEngine.registerRunning(ip, convId, trackId, timer);
+  if (r.status !== 400) historyEngine.registerRunning(ip, convId, trackId, timer, finishAbortedResponse);
 }
 
 function handleProxy(req, res) {

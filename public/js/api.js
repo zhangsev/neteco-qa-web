@@ -16,7 +16,17 @@ export function isSafeUrl(u) {
 }
 
 export class AskError extends Error {
-  constructor({ kind, message, status = 0, requestId = '', sessionId = '', clientRequestId = '', code = '' }) {
+  constructor({
+    kind,
+    message,
+    status = 0,
+    requestId = '',
+    sessionId = '',
+    clientRequestId = '',
+    code = '',
+    activeConversationId = '',
+    activeTurnId = '',
+  }) {
     super(message);
     this.name = 'AskError';
     this.kind = kind; // network | timeout | aborted | http | bad_response | invalid_input
@@ -25,6 +35,8 @@ export class AskError extends Error {
     this.requestId = requestId;
     this.sessionId = sessionId;
     this.clientRequestId = clientRequestId;
+    this.activeConversationId = activeConversationId;
+    this.activeTurnId = activeTurnId;
   }
 }
 
@@ -236,17 +248,28 @@ export function parseAskResponse({ status, headers, text }, clientRequestId, opt
   if (status < 200 || status >= 300) {
     let serverMsg = '';
     let code = '';
+    let activeConversationId = '';
+    let activeTurnId = '';
     if (json) {
       const e = json.error;
-      if (e && typeof e === 'object') { serverMsg = e.message || ''; code = e.code || ''; }
-      else if (typeof e === 'string') serverMsg = e;
+      if (e && typeof e === 'object') {
+        serverMsg = e.message || '';
+        code = e.code || '';
+        activeConversationId = String(e.conversation_id || e.conversationId || '');
+        activeTurnId = String(e.turn_id || e.turnId || '');
+      } else if (typeof e === 'string') {
+        serverMsg = e;
+      }
       serverMsg = serverMsg || json.message || (typeof json.detail === 'string' ? json.detail : '');
       code = code || json.code || '';
+      activeConversationId = activeConversationId || String(json.conversation_id || json.conversationId || '');
+      activeTurnId = activeTurnId || String(json.turn_id || json.turnId || '');
     }
     throw new AskError({
       kind: 'http', status, code: String(code),
       message: errorMessageFor(status, String(serverMsg).slice(0, 500)),
       requestId, sessionId, clientRequestId,
+      activeConversationId, activeTurnId,
     });
   }
   if (json && json.is_error === true) {

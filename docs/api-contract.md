@@ -146,8 +146,8 @@ curl -sS -i -X POST http://<QA_HOST_IP>/api/ask -H 'Content-Type: application/js
 
 | 接口 | 请求体 / 参数 | 说明 |
 | --- | --- | --- |
-| `GET /api/history` | 无 | 返回 `{"ip": "10.x.x.x", "active_id": "...", "conversations": [...]}` |
-| `PUT /api/history/turn` | `{"conversation": {id, title, createdAt, updatedAt}, "turn": {...}, "active_id": "...", "retry": false}` | 按 `conversation.id` + `turn.id` 增量新增或更新单轮问答；多标签页各自独立提交，互不覆盖 |
+| `GET /api/history` | 可选 `?turn=<tid>` | 不带参数返回全量 `{"ip": "10.x.x.x", "active_id": "...", "conversations": [...]}`；带 `?turn=<tid>` 轻量返回单轮状态 `{"ip": "...", "conversation_id": "...", "turn": {...}}` 供恢复轮询使用 |
+| `PUT /api/history/turn` | `{"conversation": {id, title, createdAt, updatedAt}, "turn": {...}, "active_id": "...", "retry": false}` | 按 `conversation.id` + `turn.id` 增量新增或更新已完成/失败轮次（**客户端传入 `status: "pending"` 一律忽略**，`pending` 仅由 `/api/ask` 独占写入） |
 | `PUT /api/history/active` | `{"active_id": "..."}` | 更新该 IP 当前选中的会话 ID |
 | `DELETE /api/history/turn?conv=<cid>&turn=<tid>` | Query 参数 | 删除指定会话中的单个轮次（如「修改问题」重填时） |
 | `DELETE /api/history?id=<cid>` | 可选 `id` | 传 `id` 删除单条对话；不传 `id` 清空该 IP 下全部历史对话 |
@@ -156,12 +156,13 @@ curl -sS -i -X POST http://<QA_HOST_IP>/api/ask -H 'Content-Type: application/js
 ### 6.3 轮次状态单调优先级（防旧状态倒退覆盖）
 
 服务端在 `PUT /api/history/turn`、后台 `/api/ask` 完成回调及 `POST /api/history/cancel` 写入前，必须执行状态单调校验：
-1. **已完成态不可逆（`done` 最高优）**：一旦服务端某轮次已是 `status: "done"`，任何 `status: "pending"` 或 `status: "error"`（含取消/超时）请求均不得覆盖该轮次，直接忽略写入并返回当前 `done` 记录。
-2. **失败态防误回退**：若服务端某轮次已是 `status: "error"`，除非请求显式携带 `"retry": true`（用户点击「重试」），否则迟到的 `status: "pending"` 请求不得将其改回 `pending`。
+1. **`pending` 状态独占写入**：`PUT /api/history/turn` 只接受终态（`done` / `error`），收到 `status: "pending"` 直接忽略（返回 `{"ok": true, "applied": false}`），防止重试被 `429` 拦截时留下无人执行的假 `pending` 轮次。
+2. **已完成态不可逆（`done` 最高优）**：一旦服务端某轮次已是 `status: "done"`，任何 `status: "pending"` 或 `status: "error"`（含取消/超时）请求均不得覆盖该轮次，直接忽略写入并返回当前 `done` 记录。
+3. **失败态防误回退**：`/api/ask` 内部将已处于 `status: "error"` 的轮次重新置为 `pending` 时，仅当请求显式携带 `"retry": true` 才允许状态转移。
 
 ### 6.4 并发配额与数据留存策略
 
-- **每 IP 并发上限 = 1**：同一固定 IP 同时只允许运行 1 个 `/api/ask` 子进程；重复提交返回 `429` + `{"error": {"code": "BUSY_SAME_IP", "message": "你有一个问题仍在处理中，请等待完成或先停止。"}}`。
+- **每 IP 并发上限 = 1**：同一固定 IP 同时只允许运行 1 个 `/api/ask` 子进程；重复提交返回 `429` + `{"error": {"code": "BUSY_SAME_IP", "message": "你有一个问题仍在处理中，请等待完成或先停止。", "conversation_id": "<在途会话ID>", "turn_id": "<在途轮次ID>"}}`，前端据此精确切回正在运行的轮次恢复轮询。
 - **条数与天数留存上限**：每个 IP 最多保留最近活跃的 **30 条**会话（按 `updatedAt` 淘汰最旧会话）；服务端定期清理超过 `HISTORY_RETENTION_DAYS`（默认 **30 天**）未更新的历史文件，磁盘文件权限固定为 `0600`。
 
 ## 7. 待 Linux Agent 确认

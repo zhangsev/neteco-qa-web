@@ -151,7 +151,7 @@ curl -s -X POST http://<QA_HOST_IP>/api/ask -H 'Content-Type: application/json' 
    - 本功能面向「每台办公 PC 分配固定内网 IP」的研发内网环境，用于解决刷新页面任务丢失及跨浏览器恢复历史问题，**不具备账号鉴权与机密隔离能力**。请勿在提问或补充信息中输入密码、私钥、Token 等敏感凭据。
 2. **共用工位、DHCP、VPN 与 NAT 网关场景限制**
    - 若办公网某网段启用了 DHCP 动态租约变更、多人共用一台测试机/公用终端，或通过统一 VPN / NAT 出口网关访问问答主机（导致多人在 `nginx` 侧呈现相同 `$remote_addr`），相同 IP 下将共享对话历史与单并发配额（`429 BUSY_SAME_IP`）。
-   - 对于公用终端或 NAT 共享环境，可在 `config.js` 中设置 `localPersist: false`（本地仅使用 `sessionStorage`，关闭标签页即销毁，且自动清理遗留 `localStorage`）以及 `serverHistory: false`（关闭服务端按 IP 历史同步）。
+   - 对于公用终端或 NAT 共享环境，只需在 `config.js` 中设置 `localPersist: false`：本地将仅使用当前标签页 `sessionStorage`（关闭标签页即销毁，且启动时自动清除遗留 `localStorage`），并**默认同步关闭服务端按 IP 历史同步**，防止下一位使用者看到前人的记录。若专人电脑只想关闭服务端同步而保留本机历史，可单独设 `serverHistory: false`。
 3. **数据最小化、留存周期与一键清空**
    - 每台客户端 IP 最多保留最近活跃的 **30 条**对话；服务端历史文件权限严格限制为 `0600`，并按 `HISTORY_RETENTION_DAYS`（默认 **30 天**）自动清理过期历史。
    - 用户点击左侧栏「清空」按钮时，将同步清除浏览器 `localStorage`、`sessionStorage`、待同步重试队列以及服务端对应 IP 的全部历史记录。

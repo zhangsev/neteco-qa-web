@@ -12,7 +12,16 @@ import {
   formatLocation,
   AskError,
 } from '../public/js/api.js';
-import { createStore, createRemotePoller, canAcceptTurnUpdate, LS_KEY, LEGACY_SS_KEY, SYNC_QUEUE_KEY } from '../public/js/store.js';
+import {
+  createStore,
+  createRemotePoller,
+  canAcceptTurnUpdate,
+  isServerHistoryEnabled,
+  LS_KEY,
+  LEGACY_SS_KEY,
+  SYNC_QUEUE_KEY,
+  SYNC_DEAD_KEY,
+} from '../public/js/store.js';
 import { resolveClientIp, canTransitionTurn, createMockHistoryEngine } from '../server.mjs';
 
 const hdr = (o = {}) => ({ get: (k) => o[k] ?? null });
@@ -162,7 +171,7 @@ test('S1：resolveClientIp 仅在 trustProxy 且对端为回环地址时信任 X
   assert.equal(resolveClientIp({ headers: { 'x-real-ip': '10.0.0.1' }, socket: { remoteAddress: '::ffff:10.24.8.99' } }, { trustProxy: true }), '10.24.8.99');
 });
 
-test('S2 & S3：增量历史引擎多标签页隔离、done 状态单调不可逆与每 IP 运行互斥', () => {
+test('S2 & S3 & B2：增量历史引擎多标签页隔离、拒绝客户端写 pending、done 状态单调不可逆与每 IP 运行互斥', () => {
   assert.equal(canTransitionTurn({ status: 'done' }, { status: 'pending' }), false);
   assert.equal(canTransitionTurn({ status: 'done' }, { status: 'error' }), false);
   assert.equal(canTransitionTurn({ status: 'error' }, { status: 'pending' }, { retry: false }), false);
@@ -170,22 +179,32 @@ test('S2 & S3：增量历史引擎多标签页隔离、done 状态单调不可�
   assert.equal(canAcceptTurnUpdate({ status: 'done' }, { status: 'error' }), false);
 
   const eng = createMockHistoryEngine();
-  // 标签页 A 与标签页 B 并发增量写入不同会话，互不覆盖
+  // B2：客户端未带 allowPendingWrite 时严禁写入 pending 轮次
+  const rClientPending = eng.upsertTurn('10.0.0.8', { id: 'c-fake', title: '假挂起' }, { id: 't-fake', question: 'qf', status: 'pending' });
+  assert.equal(rClientPending.applied, false);
+  assert.equal(rClientPending.ignored_pending, true);
+  assert.equal(eng.getRecord('10.0.0.8').conversations.length, 0);
+
+  // 标签页 A 同步终态 + /api/ask 内部写入标签页 B 的 pending 轮次，互不覆盖
   eng.upsertTurn('10.0.0.8', { id: 'c-tab-a', title: '会话A', updatedAt: 100 }, { id: 't-a1', question: 'qa', status: 'done', answer: 'ok-a' });
-  eng.upsertTurn('10.0.0.8', { id: 'c-tab-b', title: '会话B', updatedAt: 200 }, { id: 't-b1', question: 'qb', status: 'pending' });
+  eng.upsertTurn('10.0.0.8', { id: 'c-tab-b', title: '会话B', updatedAt: 200 }, { id: 't-b1', question: 'qb', status: 'pending' }, { allowPendingWrite: true });
   assert.equal(eng.getRecord('10.0.0.8').conversations.length, 2);
+  assert.equal(eng.getTurn('10.0.0.8', 't-b1')?.conversation_id, 'c-tab-b');
 
   // 已完成的轮次绝不被迟到的 pending 或 error 覆盖
-  const rBlocked = eng.upsertTurn('10.0.0.8', { id: 'c-tab-a' }, { id: 't-a1', status: 'pending' });
+  const rBlocked = eng.upsertTurn('10.0.0.8', { id: 'c-tab-a' }, { id: 't-a1', status: 'error', error: { message: 'late err' } });
   assert.equal(rBlocked.applied, false);
   assert.equal(eng.getRecord('10.0.0.8').conversations.find((c) => c.id === 'c-tab-a').turns[0].status, 'done');
 
-  // 每 IP 运行槽位隔离与取消
+  // 每 IP 运行槽位隔离、在途元数据查询与取消回调闭合
+  let cancelHookCalled = false;
   const dummyTimer = setTimeout(() => {}, 60000);
-  eng.registerRunning('10.0.0.8', 'c-tab-b', 't-b1', dummyTimer);
+  eng.registerRunning('10.0.0.8', 'c-tab-b', 't-b1', dummyTimer, () => { cancelHookCalled = true; });
   assert.equal(eng.hasRunning('10.0.0.8'), true);
+  assert.deepEqual({ c: eng.getRunning('10.0.0.8').convId, t: eng.getRunning('10.0.0.8').turnId }, { c: 'c-tab-b', t: 't-b1' });
   assert.equal(eng.hasRunning('10.0.0.9'), false);
   assert.equal(eng.cancelRunning('10.0.0.8', 't-b1'), true);
+  assert.equal(cancelHookCalled, true);
   assert.equal(eng.hasRunning('10.0.0.8'), false);
   assert.equal(eng.getRecord('10.0.0.8').conversations.find((c) => c.id === 'c-tab-b').turns[0].status, 'error');
 });
@@ -310,8 +329,10 @@ test('F2 & F4 & F5：initRemote 超时保护、本地未同步会话增量合并
     };
 
     const sMerge = createStore({ mode: 'real', onStatusChange: () => { statusChanges += 1; } });
+    // Should-fix #1：即使后台 PUT 很慢，initRemote 也不阻塞等待 flushQueue 完成
     const okMerge = await sMerge.initRemote();
     assert.equal(okMerge, true);
+    await new Promise((r) => setTimeout(r, 20));
     // 远端与本地离线会话均完整保留
     assert.equal(sMerge.conversations.length, 2);
     // 首次补传因 502 失败：syncError 为 true，且重试队列已落盘
@@ -329,8 +350,14 @@ test('F2 & F4 & F5：initRemote 超时保护、本地未同步会话增量合并
     assert.equal(sMerge.pendingSyncCount, 0);
     assert.equal(ls2.getItem(SYNC_QUEUE_KEY), null);
 
-    // 3) F5：localPersist=false 公用电脑模式只写 sessionStorage 并主动清理遗留 localStorage；clearAll 全量擦除
-    const sShared = createStore({ mode: 'mock', localPersist: false });
+    // 3) F5 & Should-fix #5：localPersist=false 公用电脑模式只写 sessionStorage、清理遗留 localStorage，且默认关闭服务端按 IP 同步
+    assert.equal(isServerHistoryEnabled({ mode: 'real', localPersist: false }), false);
+    assert.equal(isServerHistoryEnabled({ mode: 'real', localPersist: true }), true);
+    let sharedFetched = false;
+    globalThis.fetch = async () => { sharedFetched = true; return { ok: true, status: 200, json: async () => ({ conversations: [] }) }; };
+    const sShared = createStore({ mode: 'real', localPersist: false });
+    assert.equal(await sShared.initRemote(), false);
+    assert.equal(sharedFetched, false);
     assert.equal(ls2.getItem(LS_KEY), null);
     const cShared = sShared.newConversation();
     sShared.addTurn(cShared.id, '公用机临时提问', '');
@@ -351,42 +378,171 @@ test('F2 & F4 & F5：initRemote 超时保护、本地未同步会话增量合并
   }
 });
 
-test('F1：createRemotePoller 超时封顶与连续 5 次网络异常自动熔断释放', async () => {
+test('B1 & B2 & B3：异步发送期间改队列不丢操作、前端不写 pending 与 429 轮次解析、413 死信隔离保数据', async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    // --- B1：PUT 在途等待期间执行 clearAll()，前序 PUT 返回后绝不能把 clear_all 误 shift 掉 ---
+    const ls = memStorage();
+    globalThis.window = { localStorage: ls, sessionStorage: memStorage() };
+    let resolveInflightPut = null;
+    const sentOps = [];
+    globalThis.fetch = (url, init = {}) => {
+      const method = init.method || 'GET';
+      if (method === 'GET') {
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ ip: '10.0.0.5', active_id: null, conversations: [] }) });
+      }
+      sentOps.push({ method, url: String(url) });
+      if (method === 'PUT' && !resolveInflightPut) {
+        return new Promise((resolve) => { resolveInflightPut = () => resolve({ ok: true, status: 200 }); });
+      }
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
+    };
+
+    const sB1 = createStore({ mode: 'real' });
+    await sB1.initRemote();
+    const conv1 = sB1.newConversation();
+    // B2：addTurn 和 updateTurn(pending) 不得发送任何 PUT /api/history/turn
+    const turn1 = sB1.addTurn(conv1.id, '测试 B1', '');
+    sB1.updateTurn(conv1.id, turn1.id, { status: 'pending' }, { retry: true });
+    assert.equal(sentOps.length, 0);
+
+    // 变为 done 时触发异步 PUT（挂起在 resolveInflightPut）
+    sB1.updateTurn(conv1.id, turn1.id, { status: 'done', answer: 'a1', sources: [] });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(sentOps.length, 1);
+    assert.equal(sentOps[0].method, 'PUT');
+
+    // 在 PUT 尚未返回时用户点击「清空全部」
+    const clearPromise = sB1.clearAll();
+    // 放行在途 PUT，队列应继续把 clear_all (DELETE /api/history) 发出，绝不可将其误删
+    resolveInflightPut();
+    await clearPromise;
+    await sB1.flushSyncQueue();
+    assert.ok(sentOps.some((op) => op.method === 'DELETE' && op.url === '/api/history'), 'clear_all DELETE must be sent');
+
+    // --- B2：429 BUSY_SAME_IP 解析 activeConversationId / activeTurnId 且 findPendingTurn 精确匹配 ---
+    assert.throws(
+      () => parseAskResponse({
+        status: 429,
+        headers: hdr(),
+        text: JSON.stringify({
+          error: { code: 'BUSY_SAME_IP', message: '仍在处理中', conversation_id: 'c-real', turn_id: 't-real' },
+        }),
+      }, 'c-req'),
+      (e) => e instanceof AskError && e.code === 'BUSY_SAME_IP' && e.activeConversationId === 'c-real' && e.activeTurnId === 't-real',
+    );
+
+    // --- B3：413 永久拒绝转入死信队列，不阻塞后续正常轮次同步，且 refreshFromServer 合并时不丢本地记录 ---
+    const lsB3 = memStorage();
+    globalThis.window = { localStorage: lsB3, sessionStorage: memStorage() };
+    const serverConvs = [];
+    globalThis.fetch = async (url, init = {}) => {
+      const method = init.method || 'GET';
+      if (method === 'GET') {
+        return { ok: true, status: 200, json: async () => ({ ip: '10.0.0.6', active_id: null, conversations: serverConvs }) };
+      }
+      if (method === 'PUT' && String(url).endsWith('/turn')) {
+        const body = JSON.parse(init.body);
+        if (body.turn.question === '超大轮次') return { ok: false, status: 413 };
+        serverConvs.push({ ...body.conversation, turns: [body.turn] });
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    };
+
+    const sB3 = createStore({ mode: 'real' });
+    await sB3.initRemote();
+    const cBig = sB3.newConversation();
+    const tBig = sB3.addTurn(cBig.id, '超大轮次', '');
+    sB3.updateTurn(cBig.id, tBig.id, { status: 'done', answer: 'x'.repeat(100), sources: [] });
+
+    const cSmall = sB3.newConversation();
+    const tSmall = sB3.addTurn(cSmall.id, '正常轮次', '');
+    sB3.updateTurn(cSmall.id, tSmall.id, { status: 'done', answer: 'ok', sources: [] });
+
+    await sB3.flushSyncQueue();
+    // 413 已转入死信队列，不阻塞后续 cSmall 同步成功
+    assert.equal(sB3.syncDeadCount, 1);
+    assert.ok(lsB3.getItem(SYNC_DEAD_KEY));
+    assert.equal(sB3.pendingSyncCount, 0);
+    assert.equal(serverConvs.length, 1);
+    assert.equal(serverConvs[0].id, cSmall.id);
+
+    // 关键验证：refreshFromServer 拉回远端（只有 cSmall）时，本地未上云的 cBig 必须完整保留，绝不丢失！
+    await sB3.refreshFromServer();
+    assert.ok(sB3.get(cBig.id), '413 dead-lettered local conversation must be preserved across refreshFromServer');
+    assert.equal(sB3.get(cBig.id).turns[0].answer.length, 100);
+  } finally {
+    globalThis.fetch = origFetch;
+    delete globalThis.window;
+  }
+});
+
+test('F1 & Should-fix #2/#3：createRemotePoller 免疫服务端时钟偏差、防重入并发与连续 5 次网络熔断', async () => {
   const origFetch = globalThis.fetch;
   try {
     globalThis.window = { localStorage: memStorage(), sessionStorage: memStorage() };
     let netOk = true;
-    globalThis.fetch = async (_url, init = {}) => {
+    let getCount = 0;
+    let slowRefreshResolve = null;
+    globalThis.fetch = (_url, init = {}) => {
       const method = init.method || 'GET';
       if (method === 'GET') {
-        if (!netOk) throw new Error('ECONNREFUSED');
-        return {
+        getCount += 1;
+        if (!netOk) return Promise.reject(new Error('ECONNREFUSED'));
+        if (slowRefreshResolve) {
+          return new Promise((resolve) => {
+            slowRefreshResolve = () => resolve({
+              ok: true,
+              status: 200,
+              json: async () => ({ ip: '10.24.8.77', conversation_id: 'c1', turn: { id: 't1', question: 'q', status: 'pending', startedAt: 1000 } }),
+            });
+          });
+        }
+        return Promise.resolve({
           ok: true,
           status: 200,
           json: async () => ({
             ip: '10.24.8.77',
             active_id: 'c1',
-            conversations: [{ id: 'c1', title: 't', createdAt: 1, updatedAt: 2, turns: [{ id: 't1', question: 'q', status: 'pending', startedAt: Date.now() - 400000 }] }],
+            // 故意让服务端 startedAt 比客户端早 1 小时，验证不会因时钟偏差立即误判超时
+            conversations: [{ id: 'c1', title: 't', createdAt: 1, updatedAt: 2, turns: [{ id: 't1', question: 'q', status: 'pending', startedAt: Date.now() - 3600_000 }] }],
           }),
-        };
+        });
       }
-      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
     };
 
-    // 1) 超过 timeoutMs + graceMs 时立即停止并标为 timeout
     const s1 = createStore({ mode: 'real' });
     await s1.initRemote();
+    let fakeNow = 1_000_000;
     let doneEvent1 = null;
     const poller1 = createRemotePoller({
       store: s1, convId: 'c1', turnId: 't1', timeoutMs: 300000, graceMs: 30000, pollIntervalMs: 0,
+      nowFn: () => fakeNow,
       onDone: (ev) => { doneEvent1 = ev; },
     });
+
+    // 1) 即使服务端 startedAt 偏差 1 小时，刚启动轮询时绝不误判超时；且重入调用只发 1 次 GET
+    slowRefreshResolve = () => {};
+    const beforeGets = getCount;
+    const pA = poller1.pollOnce();
+    const pB = poller1.pollOnce(); // 重入调用应直接跳过
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(getCount - beforeGets, 1);
+    slowRefreshResolve();
+    slowRefreshResolve = null;
+    await Promise.all([pA, pB]);
+    assert.equal(doneEvent1, null);
+
+    // 2) 当本机轮询耗时超过 timeoutMs + graceMs 时，准确触发 timeout 熔断
+    fakeNow += 330001;
     await poller1.pollOnce();
     assert.equal(doneEvent1?.reason, 'timeout');
     assert.equal(s1.get('c1').turns[0].status, 'error');
     assert.equal(s1.get('c1').turns[0].error.kind, 'timeout');
 
-    // 2) 未超时但连续 5 次刷新失败时自动熔断并报错“无法连接问答服务”
+    // 3) 未超时但连续 5 次刷新失败时自动熔断并报错“无法连接问答服务”
     globalThis.fetch = async (_url, init = {}) => {
       if (!init.method || init.method === 'GET') {
         if (!netOk) return { ok: false, status: 502 };

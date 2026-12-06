@@ -6,10 +6,10 @@
 window.NETECO_QA_CONFIG = {
   mode: 'mock',
   apiUrl: '/api/ask',
-  // 服务端按固定 IP 保存历史记录接口（未部署该接口时自动降级为本机存储）
+  // 服务端按固定 IP 保存历史记录接口（未部署该接口时自动降级为本机存储；公用电脑设 localPersist: false 时默认自动关闭）
   historyUrl: '/api/history',
-  serverHistory: true,
-  // 本机持久保存开关：true 使用 localStorage（专人固定电脑）；公用电脑可设为 false 退回 sessionStorage（关页即清）
+  // 本机持久保存开关：true 使用 localStorage + 服务端按 IP 同步（专人固定电脑）；
+  // 公用电脑请设为 false（仅保存在当前标签页 sessionStorage，关页即清，且默认不同步服务端）
   localPersist: true,
   // CodeAgentCLI 检索知识库与源码可能较慢，前端超时略大于服务端超时
   timeoutMs: 300000,
