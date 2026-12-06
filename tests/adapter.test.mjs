@@ -12,6 +12,8 @@ import {
   formatLocation,
   AskError,
 } from '../public/js/api.js';
+import { createStore } from '../public/js/store.js';
+import { resolveClientIp } from '../server.mjs';
 
 const hdr = (o = {}) => ({ get: (k) => o[k] ?? null });
 
@@ -135,4 +137,92 @@ test('mock 客户端：成功、失败、is_error、停止', async () => {
 test('超时', async () => {
   const c = createAskClient({ mode: 'mock', timeoutMs: 100 });
   await assert.rejects(c.ask('x #slow'), (e) => e.kind === 'timeout');
+});
+
+function memStorage() {
+  const m = new Map();
+  return {
+    getItem: (k) => (m.has(k) ? m.get(k) : null),
+    setItem: (k, v) => m.set(k, String(v)),
+    removeItem: (k) => m.delete(k),
+  };
+}
+
+test('resolveClientIp 优先读取 X-Real-IP 与 X-Forwarded-For 并去除 ::ffff: 前缀', () => {
+  assert.equal(resolveClientIp({ headers: { 'x-real-ip': '10.24.8.15' }, socket: { remoteAddress: '127.0.0.1' } }), '10.24.8.15');
+  assert.equal(resolveClientIp({ headers: { 'x-forwarded-for': '10.24.8.16, 10.0.0.1' }, socket: { remoteAddress: '127.0.0.1' } }), '10.24.8.16');
+  assert.equal(resolveClientIp({ headers: {}, socket: { remoteAddress: '::ffff:10.24.8.17' } }), '10.24.8.17');
+});
+
+test('store：本地 localStorage 持久化、旧版 sessionStorage 迁移与按 IP 服务端历史同步/恢复', async () => {
+  const ls = memStorage();
+  const ss = memStorage();
+  ss.setItem('neteco-qa:session:v1', JSON.stringify({
+    activeId: 'c1',
+    conversations: [{ id: 'c1', title: '旧会话', createdAt: 1, updatedAt: 2, turns: [{ id: 't1', question: 'q1', status: 'done', answer: 'a1', sources: [] }] }],
+  }));
+  globalThis.window = { localStorage: ls, sessionStorage: ss };
+
+  // 1) 自动从旧版 sessionStorage 迁移到 localStorage
+  const sLocal = createStore({ mode: 'mock' });
+  assert.equal(sLocal.conversations.length, 1);
+  assert.equal(sLocal.conversations[0].title, '旧会话');
+  assert.ok(ls.getItem('neteco-qa:history:v2'));
+
+  // 2) 服务端未部署 /api/history (404) 时平滑回退到 localStorage
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => ({ ok: false, status: 404 });
+    const sFallback = createStore({ mode: 'real' });
+    const ok404 = await sFallback.initRemote();
+    assert.equal(ok404, false);
+    assert.equal(sFallback.serverSynced, false);
+    assert.equal(sFallback.conversations.length, 1);
+
+    // 3) 服务端开启 /api/history：返回固定 IP 及后台运行中的 pending 轮次（模拟按 F5 刷新后恢复）
+    let cancelledTurn = '';
+    let serverTurns = [
+      { id: 't-run', question: '动态建模涉及哪些表', status: 'pending', startedAt: Date.now() - 12000 },
+    ];
+    globalThis.fetch = async (url, init = {}) => {
+      if (String(url).endsWith('/cancel')) {
+        cancelledTurn = JSON.parse(init.body).turn_id;
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      if (!init.method || init.method === 'GET') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ip: '10.24.8.101',
+            active_id: 'c-ip',
+            conversations: [{ id: 'c-ip', title: '动态建模涉及哪些表', createdAt: 10, updatedAt: 20, turns: serverTurns }],
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    };
+
+    const sRemote = createStore({ mode: 'real', localStorage: memStorage() });
+    const ok200 = await sRemote.initRemote();
+    assert.equal(ok200, true);
+    assert.equal(sRemote.serverSynced, true);
+    assert.equal(sRemote.clientIp, '10.24.8.101');
+    // 刷新后 pending 不会被误判为中断，可继续轮询拿到最终结果
+    assert.equal(sRemote.findPendingTurn()?.turn.id, 't-run');
+
+    serverTurns = [
+      { id: 't-run', question: '动态建模涉及哪些表', status: 'done', answer: '涉及 `t_mdl_virtual_point`', sources: ['neteco-modeling:src/A.java:10-20'] },
+    ];
+    await sRemote.refreshFromServer();
+    assert.equal(sRemote.findPendingTurn(), null);
+    assert.equal(sRemote.conversations[0].turns[0].status, 'done');
+    assert.equal(sRemote.conversations[0].turns[0].sources[0].repo, 'neteco-modeling');
+
+    await sRemote.cancelRemoteTurn('t-999');
+    assert.equal(cancelledTurn, 't-999');
+  } finally {
+    globalThis.fetch = origFetch;
+    delete globalThis.window;
+  }
 });

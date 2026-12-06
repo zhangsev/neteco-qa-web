@@ -100,6 +100,7 @@ html[data-theme="neo"] .dot { font-family: var(--mono); border-radius: 4px; }
 html[data-theme="neo"] .dot-pending { background: rgba(77, 226, 255, .12); color: var(--cyan); }
 html[data-theme="neo"] .dot-error { background: rgba(255, 77, 109, .14); color: var(--danger); }
 html[data-theme="neo"] .sidebar-foot { border-top: 1px dashed var(--line); color: var(--dim); font-size: 11.5px; }
+html[data-theme="neo"] .ip-badge { background: rgba(77, 226, 255, .1); border: 1px solid rgba(77, 226, 255, .3); color: var(--cyan); font-family: var(--mono); border-radius: 4px; font-size: 10.5px; }
 html[data-theme="neo"] .link-btn { color: var(--cyan); }
 
 /* ---------- 顶栏 ---------- */

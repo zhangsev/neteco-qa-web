@@ -8,11 +8,11 @@
 | --- | --- |
 | 地址 | 与页面同源的 `POST /api/ask`，由 nginx 反向代理到问答服务，浏览器不跨域，**不需要 CORS** |
 | 请求头 | `Content-Type: application/json`；`Accept: application/json`；`X-Client-Request-ID: web-<32位hex>`（前端每次请求生成一个，重试时重新生成） |
-| 请求体 | `{"question": "..."}`，**只有这一个字段** |
+| 请求体 | 默认 `{"question": "..."}`；当服务端开启了 `/api/history` 按 IP 历史同步时，额外附带可选字段 `conversation_id`、`turn_id`、`raw_question`、`context`、`scope` |
 | 长度 | 前端限制 `question` ≤ 8000 字符（`config.js` 的 `maxQuestionChars`），后端建议 400/413 兜底 |
 | 并发 | 同一标签页同一时间只发一个请求；等待中禁止重复提交。全局并发上限由后端控制，超限请返回 429 |
-| 超时 | 前端 300 秒后主动中止。建议 CodeAgentCLI 执行超时 ≤ 280 秒，nginx `proxy_read_timeout` 300 秒 |
-| 中止 | 用户点「停止」或关闭页面时浏览器会断开连接；建议后端检测到断开后结束对应的 CLI 进程 |
+| 超时 | 前端 300 秒后主动中止。建议 CodeAgentCLI 执行超时 ≤ 300 秒，nginx `proxy_read_timeout` 330 秒 |
+| 停止与刷新 | 开启 `/api/history` 时，`nginx` 设 `proxy_ignore_client_abort on`，用户按 F5 刷新页面不断开后台 CLI，刷新后前端轮询 `/api/history` 恢复等待；用户点「停止」按钮时显式请求 `POST /api/history/cancel` 终止对应 CLI 进程 |
 
 ### 补充信息怎么传
 
@@ -127,7 +127,20 @@ curl -sS -i -X POST http://<QA_HOST_IP>/api/ask -H 'Content-Type: application/js
 # 期望：400 + JSON 错误体 + request_id
 ```
 
-## 6. 待 Linux Agent 确认
+## 6. 按客户端固定 IP 保存对话历史（可选增强：`/api/history`）
+
+内网每台办公 PC 拥有固定 IP，`nginx` 通过 `X-Real-IP: $remote_addr` 将客户端真实 IP 传给 `ask_server.py`。前端启动时自动探测 `GET /api/history`：
+- 若返回 `404`（后端尚未升级）：前端自动回退到本机 `localStorage` 持久保存，且 `POST /api/ask` 仍只发 `{"question": "..."}`，100% 向下兼容。
+- 若返回 `200`：自动启用服务端按 IP 持久化与「刷新不断任务」。
+
+| 接口 | 说明 |
+| --- | --- |
+| `GET /api/history` | 按 `X-Real-IP` 返回 `{"ip": "10.x.x.x", "active_id": "...", "conversations": [...]}` |
+| `PUT /api/history` | 前端同步会话列表 `{"active_id": "...", "conversations": [...]}`（若服务端某 turn 已完成而前端快照仍为 `pending`，以服务端状态为准） |
+| `DELETE /api/history?id=<conv_id>` | 删除该 IP 下指定对话；不传 `id` 时清空该 IP 下全部对话 |
+| `POST /api/history/cancel` | 请求体 `{"turn_id": "..."}`，终止该 IP 下正在执行的对应 CLI 子进程并标记该轮为 `aborted` |
+
+## 7. 待 Linux Agent 确认
 
 1. `sources` 是否采用第 2 节的建议字段；kb-workbench 的结果能否提供 `url`（可点击）或只能提供 `repo + path + 行号`。
 2. 问答服务的监听地址和端口（前端部署文件中暂写 `127.0.0.1:8090`）。

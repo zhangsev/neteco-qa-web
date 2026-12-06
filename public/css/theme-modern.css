@@ -70,6 +70,7 @@ html[data-theme="modern"] .history-empty { color: #64748b; }
 html[data-theme="modern"] .dot-pending { background: rgba(99, 102, 241, .25); color: #c7d2fe; }
 html[data-theme="modern"] .dot-error { background: rgba(239, 68, 68, .2); color: #fca5a5; }
 html[data-theme="modern"] .sidebar-foot { border-top-color: rgba(255, 255, 255, .08); color: #64748b; line-height: 1.55; }
+html[data-theme="modern"] .ip-badge { background: rgba(99, 102, 241, .18); color: #c7d2fe; }
 html[data-theme="modern"] .sidebar-foot .link-btn { color: #a5b4fc; }
 
 /* ---------- 顶栏 ---------- */

@@ -283,12 +283,13 @@ export function createAskClient(config = {}) {
   const gitUrlTemplate = typeof config.gitUrlTemplate === 'string' ? config.gitUrlTemplate.trim() : '';
   const transport = mode === 'real' ? realTransport(apiUrl) : mockTransport;
 
-  async function ask(question, { signal } = {}) {
+  async function ask(question, { signal, meta } = {}) {
     const clientRequestId = newClientRequestId();
     const q = String(question || '').trim();
     if (!q) throw new AskError({ kind: 'invalid_input', message: '请输入问题。', clientRequestId });
     if (q.length > maxChars) throw new AskError({ kind: 'invalid_input', message: `问题过长（${q.length} 字），上限 ${maxChars} 字。`, clientRequestId });
 
+    const payload = meta && typeof meta === 'object' ? { question: q, ...meta } : { question: q };
     const ctrl = new AbortController();
     let timedOut = false;
     const timer = setTimeout(() => { timedOut = true; ctrl.abort(); }, timeoutMs);
@@ -297,7 +298,7 @@ export function createAskClient(config = {}) {
     try {
       let raw;
       try {
-        raw = await transport({ question: q }, { signal: ctrl.signal, clientRequestId });
+        raw = await transport(payload, { signal: ctrl.signal, clientRequestId });
       } catch (e) {
         if (timedOut) throw new AskError({ kind: 'timeout', message: `等待超过 ${Math.round(timeoutMs / 1000)} 秒仍未返回，请求已中止。`, clientRequestId });
         if (ctrl.signal.aborted) throw new AskError({ kind: 'aborted', message: '已停止本次请求。', clientRequestId });

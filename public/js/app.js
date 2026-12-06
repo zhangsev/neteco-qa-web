@@ -5,7 +5,7 @@ import { createStore } from './store.js';
 
 const config = window.NETECO_QA_CONFIG || {};
 const client = createAskClient(config);
-const store = createStore();
+const store = createStore(config);
 
 const SCOPES = Array.isArray(config.scopes)
   ? config.scopes
@@ -17,7 +17,7 @@ const $ = (id) => document.getElementById(id);
 const els = {
   app: $('app'), sidebar: $('sidebar'), scrim: $('scrim'), menuBtn: $('menuBtn'),
   newChat: $('newChat'), newChatMini: $('newChatMini'), history: $('historyList'), clearAll: $('clearAll'),
-  storageNote: $('storageNote'), modeBadge: $('modeBadge'), mockBanner: $('mockBanner'), thread: $('thread'),
+  ipBadge: $('ipBadge'), storageNote: $('storageNote'), modeBadge: $('modeBadge'), mockBanner: $('mockBanner'), thread: $('thread'),
   form: $('askForm'), scopeBar: $('scopeBar'), question: $('question'), context: $('context'), ctxBox: $('ctxBox'),
   ctxCount: $('ctxCount'), ctxLinks: $('ctxLinks'), carryPrev: $('carryPrev'), charCount: $('charCount'),
   stopBtn: $('stopBtn'), sendBtn: $('sendBtn'),
@@ -391,7 +391,67 @@ function restoreComposerIfEmpty(t) {
   }
 }
 
-// ---------- 提交 / 重试 ----------
+// ---------- 提交 / 重试 / 刷新后恢复轮询 ----------
+function updateStorageStatusUI() {
+  if (store.serverSynced) {
+    if (els.ipBadge) {
+      els.ipBadge.hidden = false;
+      els.ipBadge.textContent = store.clientIp ? `终端 IP：${store.clientIp}` : '服务端同步已开启';
+    }
+    els.storageNote.textContent = '对话已按当前固定 IP 保存在内网服务端，刷新、关闭浏览器或换浏览器均不丢失。';
+  } else {
+    if (els.ipBadge) els.ipBadge.hidden = true;
+    els.storageNote.textContent = store.persistent
+      ? '对话已保存在当前电脑浏览器中，刷新或关闭页面后仍可查看。'
+      : '当前浏览器禁用了本地存储，对话只保留到刷新页面为止。';
+  }
+}
+
+function resumeRemotePolling(convId, turnId) {
+  if (inflight) return;
+  let stopped = false;
+  let timer = null;
+  const poll = async () => {
+    if (stopped) return;
+    await store.refreshFromServer();
+    if (stopped) return;
+    const conv = store.get(convId);
+    const t = conv && conv.turns.find((x) => x.id === turnId);
+    if (!t || t.status !== 'pending') {
+      clearInterval(timer);
+      inflight = null;
+      mdCache.delete(turnId);
+      if (t && t.status === 'error' && store.active && store.active.id === convId) restoreComposerIfEmpty(t);
+      render(store.active && store.active.id === convId);
+      return;
+    }
+    renderHistory();
+  };
+  timer = setInterval(poll, 2000);
+  inflight = {
+    convId,
+    turnId,
+    remotePoll: true,
+    abortRemote: async () => {
+      stopped = true;
+      clearInterval(timer);
+      await store.cancelRemoteTurn(turnId);
+      const conv = store.get(convId);
+      const t = conv && conv.turns.find((x) => x.id === turnId);
+      if (t) {
+        store.updateTurn(convId, turnId, {
+          status: 'error',
+          error: { kind: 'aborted', message: '已停止本次请求。', status: 0, code: '', requestId: '', sessionId: '', clientRequestId: t.clientRequestId || '' },
+        });
+        if (store.active && store.active.id === convId) restoreComposerIfEmpty(t);
+      }
+      inflight = null;
+      render(true);
+    },
+  };
+  render(true);
+}
+
 async function runTurn(convId, turnId) {
   if (inflight) { toast('上一个问题还在处理中，请稍候。'); return; }
   const conv = store.get(convId);
@@ -403,7 +463,10 @@ async function runTurn(convId, turnId) {
   mdCache.delete(turnId);
   render(true);
   try {
-    const res = await client.ask(composeQuestion(t.question, t.context, t.scope?.hint || ''), { signal: ctrl.signal });
+    const meta = store.serverSynced
+      ? { conversation_id: convId, turn_id: turnId, raw_question: t.question, context: t.context || '', scope: t.scope || null }
+      : undefined;
+    const res = await client.ask(composeQuestion(t.question, t.context, t.scope?.hint || ''), { signal: ctrl.signal, meta });
     store.updateTurn(convId, turnId, {
       status: 'done',
       answer: res.answer,
@@ -512,7 +575,7 @@ function init() {
     document.title = '【模拟】SPMS 技术问答';
   }
   if (window.matchMedia && window.matchMedia('(max-width: 820px)').matches) els.question.placeholder = '输入 SPMS 技术问题';
-  if (!store.persistent) els.storageNote.textContent = '当前浏览器禁用了会话存储，对话只保留到刷新页面为止。';
+  updateStorageStatusUI();
 
   renderScopeBar();
   syncThemeSwitch();
@@ -522,7 +585,12 @@ function init() {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); submit(); }
   });
   for (const ta of [els.question, els.context]) ta.addEventListener('input', () => { autosize(ta); updateComposer(); });
-  els.stopBtn.addEventListener('click', () => inflight && inflight.ctrl.abort());
+  els.stopBtn.addEventListener('click', () => {
+    if (!inflight) return;
+    if (inflight.remotePoll && inflight.abortRemote) { inflight.abortRemote(); return; }
+    if (store.serverSynced) store.cancelRemoteTurn(inflight.turnId);
+    if (inflight.ctrl) inflight.ctrl.abort();
+  });
   els.carryPrev.addEventListener('click', carryPrevious);
   const newChat = () => { store.newConversation(); activeScope = null; renderScopeBar(); setSidebar(false); render(true); if (!inflight) els.question.focus(); };
   els.newChat.addEventListener('click', newChat);
@@ -530,7 +598,7 @@ function init() {
   els.clearAll.addEventListener('click', () => {
     if (inflight) { toast('有请求正在进行，请先停止。'); return; }
     if (!store.conversations.some((c) => c.turns.length)) return;
-    if (!window.confirm('确定清空本标签页中的全部对话吗？')) return;
+    if (!window.confirm('确定清空全部历史对话吗？')) return;
     store.clearAll(); mdCache.clear(); activeScope = null; renderScopeBar(); render(true);
   });
   els.menuBtn.addEventListener('click', () => setSidebar(!els.app.classList.contains('sidebar-open')));
@@ -543,7 +611,10 @@ function init() {
     const code = btn.closest('.code-block')?.querySelector('pre code');
     if (code) copyWithFeedback(btn, code.textContent, '复制代码');
   });
-  window.addEventListener('beforeunload', (e) => { if (inflight) { e.preventDefault(); e.returnValue = ''; } });
+  window.addEventListener('beforeunload', (e) => {
+    // 若已启用服务端按 IP 后台保持，刷新页面不会中断请求，无需拦截弹窗
+    if (inflight && !store.serverSynced) { e.preventDefault(); e.returnValue = ''; }
+  });
   setInterval(() => {
     if (!inflight) return;
     const conv = store.get(inflight.convId);
@@ -560,6 +631,19 @@ function init() {
   if (!store.active) store.newConversation();
   render(true);
   els.question.focus();
+
+  // 异步探测并同步服务端按固定 IP 保存的历史记录（若未部署则平滑保留本机 localStorage）
+  store.initRemote().then((ok) => {
+    if (!ok) return;
+    updateStorageStatusUI();
+    const pending = store.findPendingTurn();
+    if (pending && !inflight) {
+      store.setActive(pending.conv.id);
+      resumeRemotePolling(pending.conv.id, pending.turn.id);
+    } else {
+      render(true);
+    }
+  });
 }
 
 init();
