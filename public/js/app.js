@@ -33,6 +33,13 @@ const store = createStore({
     updateStorageStatusUI();
     if (els.history && !inflight && !initializingRemote) renderHistory();
   },
+  onExternalChange: () => {
+    mdCache.clear();
+    updateStorageStatusUI();
+    if (!store.active && !initializingRemote && !inflight) store.newConversation();
+    if (!inflight && !initializingRemote) render(false);
+    else if (els.history) renderHistory();
+  },
 });
 
 function releaseInflight() {

@@ -983,3 +983,53 @@ test('第四轮回归（5/5）：降级后触发 window online 事件立即唤�
     delete globalThis.window;
   }
 });
+
+test('同浏览器跨标签页 storage 事件实时同步：保留当前阅读/草稿会话，同步新增/更新/清空操作', () => {
+  const ls = memStorage();
+  const listeners = new Map();
+  globalThis.window = {
+    localStorage: ls,
+    sessionStorage: memStorage(),
+    addEventListener: (ev, fn) => {
+      if (!listeners.has(ev)) listeners.set(ev, new Set());
+      listeners.get(ev).add(fn);
+    },
+    removeEventListener: (ev, fn) => listeners.get(ev)?.delete(fn),
+  };
+  let externalEvents = 0;
+  const tabA = createStore({ mode: 'mock', onExternalChange: () => { externalEvents += 1; } });
+  try {
+    // 标签页 A 停留在空白新对话草稿上
+    const draftA = tabA.newConversation();
+    assert.equal(tabA.active?.id, draftA.id);
+
+    // 模拟标签页 B 写入了两个新会话（其中 t-b2 仍处于 pending，不应被误标为中断）
+    const payloadFromTabB = JSON.stringify({
+      activeId: 'c-tab-b2',
+      conversations: [
+        { id: 'c-tab-b2', title: 'B的进行中提问', createdAt: 20, updatedAt: 30, turns: [{ id: 't-b2', question: 'qb2', status: 'pending', startedAt: Date.now() }] },
+        { id: 'c-tab-b1', title: 'B的已完成提问', createdAt: 10, updatedAt: 15, turns: [{ id: 't-b1', question: 'qb1', status: 'done', answer: 'ab1', sources: [] }] },
+      ],
+    });
+    ls.setItem(LS_KEY, payloadFromTabB);
+    for (const fn of listeners.get('storage') || []) fn({ key: LS_KEY, newValue: payloadFromTabB });
+
+    assert.equal(externalEvents, 1);
+    // 标签页 A 当前空白草稿未被冲掉，同时侧栏已实时拿到标签页 B 的两条会话，且 pending 状态完好保留
+    assert.equal(tabA.active?.id, draftA.id);
+    assert.equal(tabA.conversations.length, 3);
+    assert.equal(tabA.get('c-tab-b2')?.turns[0].status, 'pending');
+
+    // 标签页 A 切换到 c-tab-b1 阅读，此时标签页 B 执行「清空全部」
+    tabA.setActive('c-tab-b1');
+    ls.removeItem(LS_KEY);
+    for (const fn of listeners.get('storage') || []) fn({ key: LS_KEY, newValue: null });
+
+    assert.equal(externalEvents, 2);
+    assert.equal(tabA.conversations.length, 0);
+    assert.equal(tabA.active, null);
+  } finally {
+    tabA.dispose();
+    delete globalThis.window;
+  }
+});

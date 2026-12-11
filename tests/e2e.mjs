@@ -31,6 +31,7 @@ const waitIdle = (page) => page.waitForSelector('#sendBtn:has-text("发送")', {
 
 const s1 = await startServer(5199, ['--mode', 'mock']);
 const s2 = await startServer(5198, ['--mode', 'real', '--mock-api']);
+const s3 = await startServer(5197, ['--mode', 'real', '--mock-api', '--no-history-api']);
 const browser = await chromium.launch({ executablePath: CHROME, args: ['--no-sandbox'] });
 
 try {
@@ -148,7 +149,7 @@ try {
   check('提交后补充信息清空', (await page.inputValue('#context')) === '');
   check('追问提示可见', (await page.locator('#composerHint').innerText()).includes('后端看不到本对话之前的问答'));
 
-  // 8. 多对话 + 只存 sessionStorage
+  // 8. 多对话 + localStorage 持久保存 + 多标签页 storage 事件实时联动
   await page.click('#newChat');
   check('新建对话显示欢迎页', await page.isVisible('.welcome'));
   await ask(page, '第二个对话的问题');
@@ -156,13 +157,20 @@ try {
   check('历史列表 2 个对话', (await page.locator('.history-item').count()) === 2);
   await page.locator('.history-open').nth(1).click();
   check('切换回第一个对话', (await page.locator('.msg-user').count()) === 4);
-  const storage = await page.evaluate(() => ({ ls: localStorage.length, ss: Object.keys(sessionStorage) }));
   const lsKeys = await page.evaluate(() => Object.keys(localStorage));
-  check('问答不写 localStorage，只用 sessionStorage', lsKeys.every((k) => k === 'neteco-qa:theme') && storage.ss.includes('neteco-qa:session:v1'), JSON.stringify({ lsKeys, ...storage }));
+  check('问答写入 localStorage (v2) 持久保存', lsKeys.includes('neteco-qa:history:v2'), JSON.stringify(lsKeys));
   await page.reload();
-  check('刷新后当前标签页历史仍在', (await page.locator('.history-item').count()) === 2);
+  check('刷新后历史仍在', (await page.locator('.history-item').count()) === 2);
   const page2 = await ctx.newPage(); await page2.goto('http://127.0.0.1:5199/');
-  check('新标签页不继承历史', (await page2.locator('.history-item').count()) <= 1 && await page2.isVisible('.welcome'));
+  check('新标签页共享本机历史', (await page2.locator('.history-item').count()) === 2);
+  await page2.click('#newChat');
+  await ask(page2, '跨标签页新增问题');
+  await waitIdle(page2);
+  await page.waitForTimeout(100);
+  check('另一标签页新增对话后原标签页侧栏实时同步', (await page.locator('.history-item').count()) === 3);
+  await page2.locator('.history-del').first().click();
+  await page.waitForTimeout(100);
+  check('另一标签页删除对话后原标签页侧栏实时同步', (await page.locator('.history-item').count()) === 2);
   await page2.close();
   await page.locator('.history-open').first().click();
   await page.screenshot({ path: path.join(shots, '03-desktop-multi-turn.png') });
@@ -193,16 +201,18 @@ try {
   await mp.click('#scrim', { position: { x: 360, y: 400 } });
   await m.close();
 
-  // ================= 真实请求链路（服务端模拟 /api/ask） =================
+  // ================= 真实请求链路（服务端模拟 /api/ask + 按 IP /api/history） =================
   const r = await browser.newContext({ viewport: { width: 1280, height: 860 } });
   const rp = await r.newPage();
   const reqs = [];
   rp.on('request', (q) => { if (q.url().endsWith('/api/ask')) reqs.push({ body: q.postData(), cid: q.headers()['x-client-request-id'], ct: q.headers()['content-type'] }); });
   await rp.goto('http://127.0.0.1:5198/');
-  check('真实模式不显示模拟标识', !(await rp.isVisible('#modeBadge')));
+  await waitIdle(rp);
+  check('真实模式不显示模拟标识且显示终端 IP 标识', !(await rp.isVisible('#modeBadge')) && (await rp.isVisible('#ipBadge')));
   await ask(rp, '告警排查');
   await waitIdle(rp);
-  check('真实模式：POST /api/ask 请求体只有 question', reqs.length === 1 && reqs[0].body === JSON.stringify({ question: '告警排查' }) && /^web-/.test(reqs[0].cid) && reqs[0].ct === 'application/json', JSON.stringify(reqs[0]));
+  const req0 = reqs[0] ? JSON.parse(reqs[0].body || '{}') : {};
+  check('真实模式（含历史同步）：POST /api/ask 携带 question 与 conversation_id/turn_id', reqs.length === 1 && req0.question === '告警排查' && Boolean(req0.conversation_id) && Boolean(req0.turn_id) && /^web-/.test(reqs[0].cid) && reqs[0].ct === 'application/json', JSON.stringify(reqs[0]));
   check('真实模式：成功渲染', (await lastBot(rp).locator('.source').count()) === 5);
   await ask(rp, '网关故障 #502');
   await rp.waitForSelector('.error-card');
@@ -213,11 +223,23 @@ try {
   check('后端未返回 sources 字段时如实提示', (await lastBot(rp).innerText()).includes('后端未返回出处信息'));
   await rp.screenshot({ path: path.join(shots, '07-real-mode-api-mock.png') });
   await r.close();
+
+  // ================= 旧版后端兼容（/api/history 返回 404 时平滑降级，请求体仅含 question） =================
+  const rf = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+  const rfp = await rf.newPage();
+  const fallbackReqs = [];
+  rfp.on('request', (q) => { if (q.url().endsWith('/api/ask')) fallbackReqs.push(q.postData()); });
+  await rfp.goto('http://127.0.0.1:5197/');
+  await waitIdle(rfp);
+  await ask(rfp, '兼容旧后端');
+  await waitIdle(rfp);
+  check('旧后端 404 降级模式：POST /api/ask 请求体仅含 question', fallbackReqs.length === 1 && fallbackReqs[0] === JSON.stringify({ question: '兼容旧后端' }), JSON.stringify(fallbackReqs));
+  await rf.close();
 } catch (e) {
   check('脚本异常', false, e.stack);
 } finally {
   await browser.close();
-  s1.kill(); s2.kill();
+  s1.kill(); s2.kill(); s3.kill();
 }
 
 const failed = results.filter((x) => !x.ok);

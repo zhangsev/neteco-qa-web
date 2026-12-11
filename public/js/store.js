@@ -141,6 +141,7 @@ export function createStore(config = {}) {
   const autoRetry = config.autoRetry !== false;
   const gitUrlTemplate = typeof config.gitUrlTemplate === 'string' ? config.gitUrlTemplate.trim() : '';
   const onStatusChange = typeof config.onStatusChange === 'function' ? config.onStatusChange : null;
+  const onExternalChange = typeof config.onExternalChange === 'function' ? config.onExternalChange : null;
 
   let state = { conversations: [], activeId: null };
   let serverSynced = false;
@@ -470,6 +471,49 @@ export function createStore(config = {}) {
     globalThis.window.addEventListener('online', onWindowOnline);
   }
 
+  // 同浏览器多标签页 localStorage 变更实时同步（零网络开销，保留当前标签页阅读位置与未提交空白会话）
+  const onWindowStorage = (e) => {
+    if (!localPersist || !ls || !e) return;
+    if (e.key === SYNC_DEAD_KEY || e.key === null) {
+      try {
+        const dRaw = JSON.parse(ls.getItem(SYNC_DEAD_KEY) || '[]');
+        deadQueue = Array.isArray(dRaw) ? dRaw : [];
+      } catch { deadQueue = []; }
+      notifyStatus();
+    }
+    if ((e.key === SYNC_QUEUE_KEY || e.key === null) && !activeFlush) {
+      try {
+        const qRaw = JSON.parse(ls.getItem(SYNC_QUEUE_KEY) || '[]');
+        pendingQueue = Array.isArray(qRaw) ? qRaw : [];
+      } catch { pendingQueue = []; }
+    }
+    if (e.key !== LS_KEY && e.key !== null) return;
+    try {
+      const raw = JSON.parse((e.key === LS_KEY ? e.newValue : ls.getItem(LS_KEY)) || 'null');
+      if (!raw || !Array.isArray(raw.conversations) || raw.conversations.length === 0) {
+        state = { conversations: [], activeId: null };
+      } else {
+        const nextConvs = sanitizeLoadedConversations(raw.conversations, { allowPending: true, gitUrlTemplate });
+        const curEmptyDraft = state.conversations.find((c) => c.id === state.activeId && c.turns.length === 0);
+        if (curEmptyDraft && !nextConvs.some((c) => c.id === curEmptyDraft.id)) {
+          nextConvs.unshift(curEmptyDraft);
+        }
+        const keepCur = state.activeId && nextConvs.some((c) => c.id === state.activeId);
+        state = {
+          conversations: nextConvs.slice(0, MAX_CONVERSATIONS),
+          activeId: keepCur
+            ? state.activeId
+            : (raw.activeId && nextConvs.some((c) => c.id === raw.activeId) ? raw.activeId : (nextConvs[0]?.id || null)),
+        };
+      }
+      if (onExternalChange) onExternalChange();
+      else notifyStatus();
+    } catch { /* 忽略损坏数据 */ }
+  };
+  if (localPersist && typeof globalThis.window?.addEventListener === 'function') {
+    globalThis.window.addEventListener('storage', onWindowStorage);
+  }
+
   // 已同步时全部入队；降级期间仍持久化删除类操作，待恢复后先清理再同步
   function shouldPersistOp(op) {
     return serverSynced || (serverDowngraded && isDeleteOp(op));
@@ -631,6 +675,7 @@ export function createStore(config = {}) {
       clearRecoverTimer();
       if (typeof globalThis.window?.removeEventListener === 'function') {
         globalThis.window.removeEventListener('online', onWindowOnline);
+        globalThis.window.removeEventListener('storage', onWindowStorage);
       }
     },
 
