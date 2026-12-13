@@ -44,8 +44,11 @@ try {
   page.on('dialog', async (d) => { dialogFired = true; await d.dismiss(); });
   await page.goto('http://127.0.0.1:5199/');
   check('默认风格为 apple', (await page.getAttribute('html', 'data-theme')) === 'apple' && (await page.getAttribute('[data-theme-value="apple"]', 'aria-pressed')) === 'true');
-  check('切换器包含「默认 / 经典 / 深色」', (await page.locator('[data-theme-value]').allTextContents()).join('/') === '默认/经典/深色');
+  check('切换器包含「默认 / 暖调 / 经典 / 深色」', (await page.locator('[data-theme-value]').allTextContents()).join('/') === '默认/暖调/经典/深色');
   await page.screenshot({ path: path.join(shots, '00-default-welcome.png') });
+  await page.click('[data-theme-value="warm"]');
+  check('切换到暖调模式', (await page.getAttribute('html', 'data-theme')) === 'warm' && (await page.getAttribute('[data-theme-value="warm"]', 'aria-pressed')) === 'true');
+  await page.screenshot({ path: path.join(shots, '00a-warm-welcome.png') });
   await page.click('[data-theme-value="modern"]');
   await page.screenshot({ path: path.join(shots, '00b-classic-welcome.png') });
   await page.click('[data-theme-value="apple"]');
@@ -76,6 +79,10 @@ try {
   await page.screenshot({ path: path.join(shots, '01a-default-answer-top.png') });
   const grid = await page.evaluate(() => { const b = document.querySelector('.msg-bot:last-child .bot-body'); const s = b && b.querySelector('.sources'); const m = b && b.querySelector('.markdown'); return b && s && m ? { display: getComputedStyle(b).display, side: s.getBoundingClientRect().left > m.getBoundingClientRect().right - 2 } : null; });
   check('默认：宽屏回答与来源双栏', grid && grid.display === 'grid' && grid.side, JSON.stringify(grid));
+  await page.click('[data-theme-value="warm"]');
+  const warmGrid = await page.evaluate(() => { const b = document.querySelector('.msg-bot:last-child .bot-body'); const s = b && b.querySelector('.sources'); const m = b && b.querySelector('.markdown'); return b && s && m ? { display: getComputedStyle(b).display, side: s.getBoundingClientRect().left > m.getBoundingClientRect().right - 2 } : null; });
+  check('暖调：宽屏回答与来源双栏', warmGrid && warmGrid.display === 'grid' && warmGrid.side, JSON.stringify(warmGrid));
+  await page.screenshot({ path: path.join(shots, '01b-warm-answer.png') });
   await page.click('[data-theme-value="modern"]');
   check('切换到经典模式', (await page.getAttribute('html', 'data-theme')) === 'modern');
   await page.reload();

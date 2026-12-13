@@ -16,8 +16,9 @@ public/                 页面源码（可直接作为静态目录）
   config.js             运行时配置：mode=mock|real、apiUrl、timeoutMs、theme
   css/app.css           基础样式
   css/theme-apple.css   默认风格（Apple + 浅色玻璃）
+  css/theme-warm.css    暖调风格（护眼编辑室 + 悬浮岛工作台）
   css/theme-modern.css  经典风格
-  css/theme-neo.css     前卫风格（隐藏）
+  css/theme-neo.css     深色控制台风格
   css/layout-rail.css   宽屏回答 / 来源双栏布局
   js/theme-boot.js      渲染前确定界面风格
   js/api.js             接口适配层：请求、超时/停止、错误解析、sources 归一化
@@ -56,15 +57,16 @@ node server.mjs --mode real --proxy http://<问答服务地址>   # npm run dev:
 
 ## 界面风格
 
-顶栏右侧的切换器提供「默认 / 经典 / 深色」三项：
+顶栏右侧的切换器提供「默认 / 暖调 / 经典 / 深色」四项：
 
 | 风格 | `theme` 值 | 文件 | 说明 |
 | --- | --- | --- | --- |
 | **默认** | `apple` | `css/theme-apple.css` | Apple 风格 + 浅色玻璃背景：彩色光晕背景上的一整块玻璃窗口，半透明侧栏，近白内容区；提问是粗体大标题，来源按源码/知识库分组带编号，系统蓝主色，悬浮玻璃胶囊输入框 |
+| **暖调** | `warm` | `css/theme-warm.css` | 暖调编辑室工作台：燕麦灰米底板上的圆角悬浮岛分栏，羊皮纸护眼长文排版，陶土橘主色 + 蜜桃粉高亮卡片，叠层式悬浮输入台与右侧独立文档引用栏 |
 | **经典** | `modern` | `css/theme-modern.css` | 浅色卡片：深色侧栏、渐变气泡、引用卡片网格 |
 | **深色** | `neo` | `css/theme-neo.css` | 深色控制台风格：高对比等宽标签与流光输入栏 |
 
-- 宽屏（≥1180px）下，默认和前卫两套都是「回答在左、来源在右」，来源栏随滚动固定（`css/layout-rail.css`）。
+- 宽屏（≥1180px）下，默认、暖调和深色三套都是「回答在左、来源在右」，来源栏随滚动固定（`css/layout-rail.css`）。
 - `css/app.css` 是所有风格的基础样式，最早的朴素界面已不在切换器中。
 - 风格的优先级：网址参数 `?theme=` > 用户上次的选择 > `config.js` 的 `theme` > `apple`。用户的选择保存在 `localStorage`（键名 `neteco-qa:theme`，只存风格，不存问答内容）。
 - 系统开启「减少动态效果」时，动画会自动关闭。

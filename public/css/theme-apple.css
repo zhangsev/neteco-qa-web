@@ -259,6 +259,7 @@ html[data-theme="apple"] .toast { background: rgba(29, 29, 31, .88); backdrop-fi
   html[data-theme="apple"] .scrim { background: rgba(0, 0, 0, .25); }
   html[data-theme="apple"] .topbar { padding: 0 8px; height: 52px; }
   html[data-theme="apple"] .subtitle { display: none; }
+  html[data-theme="apple"] .theme-switch button { padding: 3px 6px; font-size: 12px; }
   html[data-theme="apple"] .mock-banner { padding: 6px 14px; }
   html[data-theme="apple"] .mock-cmds { display: none; }
   html[data-theme="apple"] .welcome { padding: 5vh 18px 16px; }
