@@ -633,7 +633,7 @@ function carryPrevious() {
 }
 
 // ---------- 界面风格 ----------
-function currentTheme() { return document.documentElement.getAttribute('data-theme') || 'apple'; }
+function currentTheme() { return document.documentElement.getAttribute('data-theme') || 'warm'; }
 function syncThemeSwitch() {
   for (const b of document.querySelectorAll('[data-theme-value]')) b.setAttribute('aria-pressed', String(b.dataset.themeValue === currentTheme()));
 }

@@ -14,8 +14,8 @@ window.NETECO_QA_CONFIG = {
   // CodeAgentCLI 检索知识库与源码可能较慢，前端超时略大于服务端超时
   timeoutMs: 300000,
   maxQuestionChars: 8000,
-  // 默认界面风格：'apple' 默认（浅色玻璃）| 'warm' 暖调（护眼编辑室悬浮岛工作台）| 'modern' 经典 | 'neo' 深色控制台
-  theme: 'apple',
+  // 默认界面风格：'warm' 暖调（默认，护眼编辑室悬浮岛工作台）| 'apple' 玻璃（浅色毛玻璃）| 'modern' 经典 | 'neo' 深色控制台
+  theme: 'warm',
   // 可选：源码仓跳转地址模板（后端未返回 url 时，用 repo/branch/path/start/end 自动拼接内网 Git 地址）
   // 示例：'http://git.example.internal/{repo}/-/blob/{branch}/{path}#L{start}-L{end}'
   gitUrlTemplate: '',

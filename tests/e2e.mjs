@@ -43,15 +43,15 @@ try {
   page.on('pageerror', (e) => consoleErrors.push(String(e)));
   page.on('dialog', async (d) => { dialogFired = true; await d.dismiss(); });
   await page.goto('http://127.0.0.1:5199/');
-  check('默认风格为 apple', (await page.getAttribute('html', 'data-theme')) === 'apple' && (await page.getAttribute('[data-theme-value="apple"]', 'aria-pressed')) === 'true');
-  check('切换器包含「默认 / 暖调 / 经典 / 深色」', (await page.locator('[data-theme-value]').allTextContents()).join('/') === '默认/暖调/经典/深色');
-  await page.screenshot({ path: path.join(shots, '00-default-welcome.png') });
-  await page.click('[data-theme-value="warm"]');
-  check('切换到暖调模式', (await page.getAttribute('html', 'data-theme')) === 'warm' && (await page.getAttribute('[data-theme-value="warm"]', 'aria-pressed')) === 'true');
-  await page.screenshot({ path: path.join(shots, '00a-warm-welcome.png') });
+  check('默认风格为 warm（暖调）', (await page.getAttribute('html', 'data-theme')) === 'warm' && (await page.getAttribute('[data-theme-value="warm"]', 'aria-pressed')) === 'true');
+  check('切换器包含「暖调 / 玻璃 / 经典 / 深色」', (await page.locator('[data-theme-value]').allTextContents()).join('/') === '暖调/玻璃/经典/深色');
+  await page.screenshot({ path: path.join(shots, '00-default-warm-welcome.png') });
+  await page.click('[data-theme-value="apple"]');
+  check('切换到玻璃模式', (await page.getAttribute('html', 'data-theme')) === 'apple' && (await page.getAttribute('[data-theme-value="apple"]', 'aria-pressed')) === 'true');
+  await page.screenshot({ path: path.join(shots, '00a-apple-welcome.png') });
   await page.click('[data-theme-value="modern"]');
   await page.screenshot({ path: path.join(shots, '00b-classic-welcome.png') });
-  await page.click('[data-theme-value="apple"]');
+  await page.click('[data-theme-value="warm"]');
   check('页面标题', (await page.textContent('.title')) === 'SPMS 技术问答');
   check('模拟模式标识可见', await page.isVisible('#modeBadge') && await page.isVisible('#mockBanner'));
 
@@ -78,22 +78,22 @@ try {
   await lastBot(page).locator('.markdown table').scrollIntoViewIfNeeded();
   await page.screenshot({ path: path.join(shots, '01a-default-answer-top.png') });
   const grid = await page.evaluate(() => { const b = document.querySelector('.msg-bot:last-child .bot-body'); const s = b && b.querySelector('.sources'); const m = b && b.querySelector('.markdown'); return b && s && m ? { display: getComputedStyle(b).display, side: s.getBoundingClientRect().left > m.getBoundingClientRect().right - 2 } : null; });
-  check('默认：宽屏回答与来源双栏', grid && grid.display === 'grid' && grid.side, JSON.stringify(grid));
-  await page.click('[data-theme-value="warm"]');
-  const warmGrid = await page.evaluate(() => { const b = document.querySelector('.msg-bot:last-child .bot-body'); const s = b && b.querySelector('.sources'); const m = b && b.querySelector('.markdown'); return b && s && m ? { display: getComputedStyle(b).display, side: s.getBoundingClientRect().left > m.getBoundingClientRect().right - 2 } : null; });
-  check('暖调：宽屏回答与来源双栏', warmGrid && warmGrid.display === 'grid' && warmGrid.side, JSON.stringify(warmGrid));
-  await page.screenshot({ path: path.join(shots, '01b-warm-answer.png') });
+  check('默认（暖调）：宽屏回答与来源双栏', grid && grid.display === 'grid' && grid.side, JSON.stringify(grid));
+  await page.click('[data-theme-value="apple"]');
+  const appleGrid = await page.evaluate(() => { const b = document.querySelector('.msg-bot:last-child .bot-body'); const s = b && b.querySelector('.sources'); const m = b && b.querySelector('.markdown'); return b && s && m ? { display: getComputedStyle(b).display, side: s.getBoundingClientRect().left > m.getBoundingClientRect().right - 2 } : null; });
+  check('玻璃：宽屏回答与来源双栏', appleGrid && appleGrid.display === 'grid' && appleGrid.side, JSON.stringify(appleGrid));
+  await page.screenshot({ path: path.join(shots, '01b-apple-answer.png') });
   await page.click('[data-theme-value="modern"]');
   check('切换到经典模式', (await page.getAttribute('html', 'data-theme')) === 'modern');
   await page.reload();
   check('经典模式刷新后保持，问答历史仍在', (await page.getAttribute('html', 'data-theme')) === 'modern' && (await page.locator('.msg-user').count()) === 1);
   await page.screenshot({ path: path.join(shots, '01c-classic-answer.png') });
   await page.goto('http://127.0.0.1:5199/?theme=neo');
-  check('隐藏样式：?theme=neo 可打开前卫', (await page.getAttribute('html', 'data-theme')) === 'neo' && (await page.locator('.msg-user').count()) === 1);
-  await page.screenshot({ path: path.join(shots, '01d-hidden-neo.png') });
-  await page.click('[data-theme-value="apple"]');
+  check('?theme=neo 可打开深色风格', (await page.getAttribute('html', 'data-theme')) === 'neo' && (await page.locator('.msg-user').count()) === 1);
+  await page.screenshot({ path: path.join(shots, '01d-neo.png') });
+  await page.click('[data-theme-value="warm"]');
   await page.goto('http://127.0.0.1:5199/');
-  check('切回默认后保持', (await page.getAttribute('html', 'data-theme')) === 'apple');
+  check('切回暖调默认后保持', (await page.getAttribute('html', 'data-theme')) === 'warm');
 
   // 2. 复制代码 / 复制答案
   await md.locator('.copy-code').first().click();
@@ -200,7 +200,7 @@ try {
   await mp.click('[data-theme-value="modern"]');
   check('窄屏经典模式无横向溢出', await mp.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await mp.screenshot({ path: path.join(shots, '05c-mobile-classic.png') });
-  await mp.click('[data-theme-value="apple"]');
+  await mp.click('[data-theme-value="warm"]');
   await mp.screenshot({ path: path.join(shots, '05-mobile-answer.png') });
   await mp.click('#menuBtn'); await mp.waitForTimeout(300);
   check('窄屏：打开对话列表', (await mp.$eval('#sidebar', (e) => e.getBoundingClientRect().left)) >= 0 && await mp.isVisible('#scrim'));
